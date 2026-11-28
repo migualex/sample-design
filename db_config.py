@@ -196,8 +196,12 @@ API_PROJECTS = {
     },
     ('Amazônia', 'Não Floresta'): {
         'amostras': 'nf_output', 'tarefas': 'nf_tasks', 'tiles': 'tiles_nf', 'classes': 'nf_classes',
-        'modos': ('square', 'polygon', 'point'), 'campos': ('data_ref', 'tipo_geom'),
+        'modos': ('square', 'polygon'), 'campos': ('data_ref', 'tipo_geom'),
         'max_scale': 10000,
+        # "Coleta Disciplina": users who also collect points with their own class list.
+        # The points stay only in the package (never sent to the API) and are exported
+        # as GeoPackage; the polygons/squares ("Coleta Prodes") go to the API as usual.
+        'disciplina': {'usuarios': ('manoel.ribeiro',)},
         # PRODES 2026: images of July 2026, 2025 and 2024 (lowest cloud cover)
         'ano_prodes': 2026, 'imagens': 'mes_menor_nuvem', 'anos_imagens': (2026, 2025, 2024),
         'mes_imagens': 7,

@@ -8,7 +8,7 @@
 
 <img src="assets/wand.svg" align="right" alt="Sample Design" width="120"/>
 
-O Sample Design coleta amostras para o treinamento de modelos de classificação de imagens Sentinel-2 com o pacote [sits](https://e-sensing.github.io/sitsbook/). Foi desenvolvido no Programa BiomasBR do INPE, no âmbito da semiautomatização do PRODES.
+O Sample Design coleta amostras para o treinamento de modelos de classificação de imagens Sentinel-2 com o pacote [sits](https://e-sensing.github.io/sitsbook/). Foi desenvolvido no Programa BiomasBR do INPE, no âmbito da semiautomatização do Prodes Amazônia.
 
 O plugin funciona com PostgreSQL/PostGIS na rede interna do INPE ou, fora dela, com a API do projeto, gravando o trabalho em um pacote local (GeoPackage).
 

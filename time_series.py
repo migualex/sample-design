@@ -10,6 +10,7 @@ import json
 import math
 import time
 from concurrent.futures import ThreadPoolExecutor
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date, datetime
@@ -20,7 +21,11 @@ from qgis.PyQt.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDateEdit, QGridLayout, QGroupBox, QHBoxLayout,
     QLabel, QListWidget, QListWidgetItem, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
-from qgis.core import QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsProject
+from .bdc_images import (read_band_values, raster_means, cube_items, LAYER_PROP as IMAGES_PROP,
+                         REFLECTANCE_SCALE)
+from qgis.core import (QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsGeometry, QgsProject,
+                       QgsRasterLayer)
+from qgis.PyQt import sip
 
 try:
     import numpy as np
@@ -37,8 +42,10 @@ try:
     except ImportError:
         from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
     import matplotlib.dates as mdates
+    from matplotlib.lines import Line2D
+    from matplotlib.transforms import ScaledTranslation
 except Exception:
-    Figure = FigureCanvas = mdates = None
+    Figure = FigureCanvas = mdates = Line2D = ScaledTranslation = None
 
 WTSS_URL = 'https://data.inpe.br/bdc/wtss/v4'
 COVERAGES = ['S2-16D-2', 'LANDSAT-16D-1', 'CBERS4-WFI-16D-2', 'mod13q1-6.1']
@@ -52,11 +59,24 @@ _PREFETCH = ('NDVI', 'EVI', 'NBR')  # indices fetched with the first query of ea
 # ═══════════════════════════════════════════════════════════════════════
 # WTSS client
 # ═══════════════════════════════════════════════════════════════════════
+_RETRIES = (1.5, 3.0, 6.0)   # waits (s) before each new try when the WTSS fails
+
+
 def _get_json(url):
-    req = urllib.request.Request(url, headers={'Accept': 'application/json',
-                                               'User-Agent': 'SampleDesign-QGIS'})
-    with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
-        return json.loads(resp.read().decode('utf-8'))
+    """GET with automatic retries: the WTSS often answers HTTP 500 for a few seconds."""
+    for wait in _RETRIES + (None,):
+        try:
+            req = urllib.request.Request(url, headers={'Accept': 'application/json',
+                                                       'User-Agent': 'SampleDesign-QGIS'})
+            with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
+                return json.loads(resp.read().decode('utf-8'))
+        except urllib.error.HTTPError as e:
+            if e.code < 500 or wait is None:
+                raise
+        except (urllib.error.URLError, TimeoutError, OSError):
+            if wait is None:
+                raise
+        time.sleep(wait)
 
 
 _nodata_cache = {}
@@ -166,9 +186,7 @@ def savitzky_golay(values, window=7, order=2):
 # ═══════════════════════════════════════════════════════════════════════
 _INDICES = ('NDVI', 'EVI', 'NBR')
 # bands checked by default in "Bandas" mode (Sentinel-2/CBERS names, Landsat/MODIS common names)
-_DEFAULT_BANDS = {'B02', 'B03', 'B04', 'B08', 'B11', 'B12', 'BAND13', 'BAND14', 'BAND15', 'BAND16',
-                  'blue', 'green', 'red', 'nir08', 'swir16', 'swir22',
-                  'blue_reflectance', 'red_reflectance', 'NIR_reflectance', 'MIR_reflectance'}
+_DEFAULT_BANDS = {'NDVI', 'NBR'}   # the user ticks other bands/indices when needed
 # attributes of S2-16D-2 shown before the WTSS answers (the list is refreshed from the WTSS later)
 _S2_ATTRS = [('NDVI', 'NDVI'), ('EVI', 'EVI'), ('NBR', 'NBR'), ('B01', 'B01 (coastal)'), ('B02', 'B02 (blue)'),
              ('B04', 'B04 (red)'), ('B08', 'B08 (nir)'), ('B8A', 'B8A (nir08)'), ('B09', 'B09 (nir09)'),
@@ -177,6 +195,15 @@ _S2_ATTRS = [('NDVI', 'NDVI'), ('EVI', 'EVI'), ('NBR', 'NBR'), ('B01', 'B01 (coa
 _BAND_COLORS = ['#1f77b4', '#2ca02c', '#d62728', '#9467bd', '#ff7f0e', '#8c564b',
                 '#e377c2', '#17becf', '#bcbd22', '#7f7f7f', '#393b79', '#637939']
 _SKIP_COMMON = {'quality', 'clearob', 'totalob', 'provenance', 'dataset', ''}
+# spectral signature: Sentinel-2 bands of 10 m and 20 m of the cube shown on the map, in wavelength
+# order (name, central wavelength in nm, resolution in m)
+SPECTRAL_COVERAGE = 'S2-16D-2'
+SPECTRAL_BANDS = [('B02', 490, 10), ('B03', 560, 10), ('B04', 665, 10), ('B05', 705, 20),
+                  ('B06', 740, 20), ('B07', 783, 20), ('B08', 842, 10), ('B8A', 865, 20),
+                  ('B11', 1610, 20), ('B12', 2190, 20)]
+SPECTRAL_INDICES = ('NDVI', 'NBR')   # shown in the legend of each sample
+INDEX_COLORS = {'NDVI': '#1A9850', 'NBR': '#E66101'}   # fixed colour of each index square
+_BAND_LABEL_PT = 34   # room (points) below the spectral chart for the vertical band names
 _attr_cache = {}
 
 
@@ -218,6 +245,10 @@ def _theme_axes(fig, ax):
     ax.set_facecolor(bg)
     ax.tick_params(colors=fg)
     ax.yaxis.label.set_color(fg)
+    ax.xaxis.label.set_color(fg)
+    for t in ax.texts:
+        if t.get_gid() == 'banda':      # band names under the spectral chart
+            t.set_color(fg)
     ax.title.set_color(fg)
     for sp in ax.spines.values():
         sp.set_color(grid)
@@ -228,6 +259,21 @@ def _theme_axes(fig, ax):
         leg.get_frame().set_edgecolor(grid)
         for t in leg.get_texts():
             t.set_color(fg)
+
+
+def _br(iso):
+    """'YYYY-MM-DD' -> 'DD/MM/YYYY'."""
+    return f'{iso[8:10]}/{iso[5:7]}/{iso[:4]}'
+
+
+def _index_floor(ax):
+    """Lower limit of an index chart: -0.2, or lower when a series goes below it (water: NDVI ~ -0.5)."""
+    low = 0.0
+    for line in ax.get_lines():
+        ys = [float(y) for y in line.get_ydata() if y is not None and y == y]
+        if ys:
+            low = min(low, min(ys))
+    return max(-1.0, min(-0.2, low - 0.05))
 
 
 def is_index(attr):
@@ -257,6 +303,11 @@ class TimeSeriesPanel(QWidget):
         self._focus = None          # id of the sample shown alone (None = checked ones)
         self._cache = {}
         self._attrs_loaded = False  # coverage bands are read from the WTSS on first use
+        self.viewed_image = None    # (tile, date) of the image shown on the map (spectral signature)
+        self._from_images = 0       # series read from the image files (WTSS down)
+        self._spec_bands = None     # [(band index, label)] of a user image (None = BDC bands)
+        self._spectra = {}          # sample id -> (observation date, {band: reflectance})
+        self._spec_cache = {}
         lay = QVBoxLayout(self)
         lay.setContentsMargins(4, 6, 4, 4)
         lay.setSpacing(6)
@@ -306,7 +357,7 @@ class TimeSeriesPanel(QWidget):
         box_f = QGroupBox('Filtro Savitzky-Golay')
         f = QHBoxLayout(box_f)
         self.chk_raw = QCheckBox('Original')
-        self.chk_raw.setChecked(True)
+        self.chk_raw.setChecked(False)   # only "Suavizada" at start; the user ticks "Original" if wanted
         self.chk_sg = QCheckBox('Suavizada')
         self.chk_sg.setChecked(True)
         self.spin_window = QSpinBox()
@@ -351,6 +402,30 @@ class TimeSeriesPanel(QWidget):
             self.figure = self.canvas = None
             lay.addWidget(QLabel('matplotlib não está disponível nesta instalação do QGIS.'))
 
+        row_img = QHBoxLayout()
+        row_img.addWidget(QLabel('Assinatura espectral'))
+        # image choice hidden: the signature always comes from the WTSS (BDC image date on the map)
+        self.combo_img = QComboBox()
+        self.combo_img.setVisible(False)
+        lay.addLayout(row_img)
+        self.lbl_spec = QLabel('Assinatura espectral da imagem em exibição: carregue amostras.')
+        self.lbl_spec.setWordWrap(True)
+        self.lbl_spec.setStyleSheet('color:#8A93A2; font-size:7.5pt;')
+        lay.addWidget(self.lbl_spec)
+        if FigureCanvas is not None:
+            self.fig_spec = Figure(figsize=(4, 3.2), tight_layout=True)
+            self.canvas_spec = FigureCanvas(self.fig_spec)
+            self.canvas_spec.setMinimumHeight(290)
+            lay.addWidget(self.canvas_spec, 1)
+            # the band names are spaced by the chart width: redraw when the panel is resized
+            self._spec_resize = QTimer(self)
+            self._spec_resize.setSingleShot(True)
+            self._spec_resize.setInterval(80)
+            self._spec_resize.timeout.connect(self._redraw_spectral)
+            self.canvas_spec.mpl_connect('resize_event', lambda _e: self._spec_resize.start())
+        else:
+            self.fig_spec = self.canvas_spec = None
+
         row_l = QHBoxLayout()
         self.lbl_list = QLabel('Amostras carregadas (clique para ver só uma):')
         self.lbl_list.setStyleSheet('color:#8A93A2; font-size:7.5pt;')
@@ -369,7 +444,7 @@ class TimeSeriesPanel(QWidget):
         self.btn_load.clicked.connect(lambda: self.load(self.samples_provider()))
         self.btn_clear.clicked.connect(self.clear)
         self.btn_show_all.clicked.connect(lambda: self.set_focus(None))
-        self.list.itemChanged.connect(lambda _: self.redraw())
+        self.list.itemChanged.connect(lambda _: (self.redraw(), self._redraw_spectral()))
         self.list.itemClicked.connect(self._on_item_clicked)
         self.combo_cov.currentIndexChanged.connect(self._on_coverage_changed)
         self.combo_attr.currentIndexChanged.connect(self._on_attr_changed)
@@ -377,7 +452,13 @@ class TimeSeriesPanel(QWidget):
             w.toggled.connect(lambda _: self.redraw())
         for w in (self.spin_window, self.spin_order):
             w.valueChanged.connect(lambda _: self.redraw())
+        self._fill_images()
+        self.combo_img.currentIndexChanged.connect(self._on_image_changed)
+        prj = QgsProject.instance()
+        for sig in (prj.layersAdded, prj.layersRemoved):
+            sig.connect(self._fill_images)
         self.redraw()  # empty chart already in the theme colours
+        self._redraw_spectral()
 
     # ------------------------------------------------------------------ state
     def set_analysis_date(self, value):
@@ -392,12 +473,53 @@ class TimeSeriesPanel(QWidget):
         self.date_end.setDate(QDate(end.year, end.month, end.day))
         self.date_start.setDate(QDate(end.year - 2, end.month, min(end.day, 28)))
 
+    def set_viewed_image(self, image):
+        """(tile, 'YYYY-MM-DD') of the BDC image shown on the map: the spectral signature follows it."""
+        image = tuple(image) if image else None
+        if image == self.viewed_image:
+            return
+        self.viewed_image = image
+        if self.combo_img.currentData() is None:   # following the BDC image
+            self._spectra = {}
+            self._fetch_spectral(self._samples)
+
+    def unload(self):
+        prj = QgsProject.instance()
+        for sig in (prj.layersAdded, prj.layersRemoved):
+            try:
+                sig.disconnect(self._fill_images)
+            except (TypeError, RuntimeError):
+                pass
+
+    def _fill_images(self, *_):
+        """'BDC image on the map' + every other raster layer of the project."""
+        if sip.isdeleted(self.combo_img):
+            return
+        atual = self.combo_img.currentData()
+        self.combo_img.blockSignals(True)
+        self.combo_img.clear()
+        self.combo_img.addItem('Imagem do BDC ligada no mapa', None)
+        for lyr in QgsProject.instance().mapLayers().values():
+            if (isinstance(lyr, QgsRasterLayer) and lyr.isValid()
+                    and lyr.customProperty(IMAGES_PROP) is None):
+                self.combo_img.addItem(lyr.name(), lyr.id())
+        i = self.combo_img.findData(atual)
+        self.combo_img.setCurrentIndex(i if i >= 0 else 0)
+        self.combo_img.blockSignals(False)
+        if atual is not None and i < 0:
+            self._on_image_changed()
+
+    def _on_image_changed(self, *_):
+        self._spectra = {}
+        self._fetch_spectral(self._samples)
+
     def attribute(self):
         return self.combo_attr.currentData() or self.combo_attr.currentText()
 
     def clear(self):
         self._samples = []
         self._series = {}
+        self._spectra = {}
         self._focus = None
         self.list.clear()
         self.btn_show_all.setEnabled(False)
@@ -465,8 +587,10 @@ class TimeSeriesPanel(QWidget):
         extra = len(samples) - MAX_SAMPLES
         self._samples = list(samples[:MAX_SAMPLES])
         self._series = {}
+        self._spectra = {}
         self._focus = None
         self._fetch(self._samples)
+        self._fetch_spectral(self._samples)
         if extra > 0:
             self.lbl_status.setText(self.lbl_status.text() +
                                     f' Mostrando as {MAX_SAMPLES} primeiras ({extra} ficaram de fora).')
@@ -521,10 +645,22 @@ class TimeSeriesPanel(QWidget):
                                             f'{done} de {len(pending)} amostra(s)...')
                     QApplication.processEvents()
                     time.sleep(0.05)
+            falhas = []
+            for s, key in jobs:
+                if key not in self._cache:
+                    try:
+                        self._cache[key] = pending[s['id']].result()
+                    except Exception as e:
+                        falhas.append((s, key, e))
+            # WTSS still failing after the retries: the series is read from the image files of
+            # the same cube shown on the map (S2-16D only)
+            if falhas and cov == SPECTRAL_COVERAGE:
+                self._series_from_images(falhas, start, end)
             for s, key in jobs:
                 try:
                     if key not in self._cache:
-                        self._cache[key] = pending[s['id']].result()
+                        e = next((x[2] for x in falhas if x[0] is s), 'sem dados')
+                        raise RuntimeError(e)
                     dates, values = self._cache[key]
                 except Exception as e:
                     erros.append(f'{s["id"]}: {e}')
@@ -539,10 +675,245 @@ class TimeSeriesPanel(QWidget):
         self._refresh_list()
         n = sum(1 for s in self._samples if s['id'] in self._series)
         msg = f'{n} série(s) de {cov}, {start:%d/%m/%Y} a {end:%d/%m/%Y}.'
+        if self._from_images:
+            msg += (f' WTSS indisponível: {self._from_images} série(s) lida(s) direto das imagens '
+                    'do BDC.')
+            self._from_images = 0
         if erros:
             msg += f' {len(erros)} erro(s): {erros[0]}'
         self.lbl_status.setText(msg)
         self.redraw()
+
+    def _fetch_spectral(self, samples):
+        """Reflectance of the 10 m and 20 m bands of each sample in the image shown on the map."""
+        if not samples:
+            self._redraw_spectral()
+            return
+        if self.combo_img.currentData() is not None:
+            return self._fetch_spectral_layer(samples, self.combo_img.currentData())
+        self._spec_bands = None
+        img = self.viewed_image
+        if not img:
+            self.lbl_spec.setText('Assinatura espectral: ligue uma imagem do BDC no mapa para escolher a data.')
+            self._redraw_spectral()
+            return
+        tile, d = img
+        dst = QgsCoordinateReferenceSystem('EPSG:4326')
+        todo, wkts, pts = [], [], []
+        for s in samples:
+            key = (tile, d, s['id'])
+            if key in self._spec_cache:
+                self._spectra[s['id']] = self._spec_cache[key]
+                continue
+            geom = QgsGeometry(s['geom'])
+            src = s.get('crs')
+            if src is not None and src.isValid() and src != dst:
+                geom.transform(QgsCoordinateTransform(src, dst, QgsProject.instance()))
+            todo.append(s)
+            wkts.append(geom.asWkt())
+            pt = geom.centroid().asPoint()
+            pts.append((round(pt.x(), 6), round(pt.y(), 6)))
+        erros = []
+        bands = [b for b, _, _ in SPECTRAL_BANDS] + list(SPECTRAL_INDICES)
+        da = date.fromisoformat(d)
+        via_imagem = 0
+        if todo:
+            # 1) WTSS, the same service of the temporal series: one light query per sample
+            #    (the pixel of the centroid, on the date of the image shown on the map)
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                nodata_values(SPECTRAL_COVERAGE)   # filled here, read by the threads
+                pending = {}
+                with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
+                    for s, (lon, lat) in zip(todo, pts):
+                        pending[s['id']] = pool.submit(fetch_series, SPECTRAL_COVERAGE, lon, lat,
+                                                       da, da, bands)
+                    while any(not f.done() for f in pending.values()):
+                        done = sum(1 for f in pending.values() if f.done())
+                        self.lbl_spec.setText(f'Assinatura espectral: consultando o WTSS ({_br(d)}), '
+                                              f'{done} de {len(pending)} amostra(s)...')
+                        QApplication.processEvents()
+                        time.sleep(0.05)
+                resto, resto_wkts = [], []
+                for s, w in zip(todo, wkts):
+                    sp = None
+                    try:
+                        dates, vals = pending[s['id']].result()
+                        if da in dates:
+                            i = dates.index(da)
+                            sp = {b: (vals.get(b) or [None] * len(dates))[i] for b in bands}
+                    except Exception as e:
+                        erros.append(f'WTSS: {e}')
+                    if sp and any(sp.get(b) is not None for b, _, _ in SPECTRAL_BANDS):
+                        self._spec_cache[(tile, d, s['id'])] = (d, sp, 1)
+                        self._spectra[s['id']] = (d, sp, 1)
+                    else:
+                        resto.append(s); resto_wkts.append(w)
+            finally:
+                QApplication.restoreOverrideCursor()
+            todo, wkts = resto, resto_wkts
+            via_imagem = len(todo)
+        if todo:
+            # 2) WTSS unavailable: read the image files (slower)
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                pending = {}
+                # one thread per band: each opens the band COG and reads the sample pixels
+                with ThreadPoolExecutor(max_workers=len(bands)) as pool:
+                    for b in bands:
+                        pending[b] = pool.submit(read_band_values, tile, d, b, wkts)
+                    while any(not f.done() for f in pending.values()):
+                        done = sum(1 for f in pending.values() if f.done())
+                        self.lbl_spec.setText(f'Assinatura espectral: lendo a imagem de {_br(d)} '
+                                              f'({done} de {len(bands)} arquivos)...')
+                        QApplication.processEvents()
+                        time.sleep(0.05)
+                values = {}
+                for b, f in pending.items():
+                    try:
+                        values[b] = f.result()
+                    except Exception as e:
+                        erros.append(f'{b}: {e}')
+                        values[b] = [(None, 0)] * len(todo)
+                for i, s in enumerate(todo):
+                    sp = {b: values[b][i][0] for b in bands}
+                    npx = max(values[b][i][1] for b, _, _ in SPECTRAL_BANDS)
+                    if any(sp.get(b) is not None for b, _, _ in SPECTRAL_BANDS):
+                        self._spec_cache[(tile, d, s['id'])] = (d, sp, npx)
+                        self._spectra[s['id']] = (d, sp, npx)
+            finally:
+                QApplication.restoreOverrideCursor()
+        msg = (f'Assinatura espectral (WTSS) da data da imagem em exibição: S2-16D de {_br(d)}, '
+               'bandas de 10 m e 20 m, no pixel do centro de cada amostra.')
+        if via_imagem:
+            msg += (f' WTSS indisponível: {via_imagem} amostra(s) lida(s) direto da imagem '
+                    '(média dos pixels dentro da amostra).')
+            erros = [e for e in erros if not e.startswith('WTSS')]
+        if erros:
+            msg += f' {len(erros)} erro(s): {erros[0]}'
+        self.lbl_spec.setText(msg)
+        self._redraw_spectral()
+
+    def _fetch_spectral_layer(self, samples, layer_id):
+        """Spectral signature in a raster layer chosen by the user: every band of the image."""
+        lyr = QgsProject.instance().mapLayer(layer_id)
+        if lyr is None or not lyr.isValid():
+            self.lbl_spec.setText('A imagem escolhida não está mais no projeto.')
+            self._spec_bands = []
+            self._redraw_spectral()
+            return
+        if lyr.providerType() != 'gdal':
+            self.lbl_spec.setText(f'"{lyr.name()}" não é um arquivo de imagem (GDAL): escolha um '
+                                  'GeoTIFF, VRT ou outro raster em arquivo.')
+            self._spec_bands = []
+            self._redraw_spectral()
+            return
+        path = lyr.source().split('|')[0]
+        n = lyr.bandCount()
+        self._spec_bands = [(i, lyr.bandName(i)) for i in range(1, n + 1)]
+        dst = QgsCoordinateReferenceSystem('EPSG:4326')
+        todo, wkts = [], []
+        for s in samples:
+            key = (layer_id, s['id'])
+            if key in self._spec_cache:
+                self._spectra[s['id']] = self._spec_cache[key]
+                continue
+            geom = QgsGeometry(s['geom'])
+            src = s.get('crs')
+            if src is not None and src.isValid() and src != dst:
+                geom.transform(QgsCoordinateTransform(src, dst, QgsProject.instance()))
+            todo.append(s)
+            wkts.append(geom.asWkt())
+        erros = []
+        if todo:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                with ThreadPoolExecutor(max_workers=min(8, n)) as pool:
+                    fut = {i: pool.submit(raster_means, path, i, wkts, None, None, lyr.crs().toWkt())
+                           for i, _ in self._spec_bands}
+                    while any(not f.done() for f in fut.values()):
+                        done = sum(1 for f in fut.values() if f.done())
+                        self.lbl_spec.setText(f'Assinatura espectral: lendo "{lyr.name()}" '
+                                              f'({done} de {n} bandas)...')
+                        QApplication.processEvents()
+                        time.sleep(0.05)
+                values = {}
+                for i, f in fut.items():
+                    try:
+                        values[i] = f.result()
+                    except Exception as e:
+                        erros.append(f'banda {i}: {e}')
+                        values[i] = [(None, 0)] * len(todo)
+                for j, s in enumerate(todo):
+                    sp = {i: values[i][j][0] for i, _ in self._spec_bands}
+                    npx = max(values[i][j][1] for i, _ in self._spec_bands)
+                    if any(v is not None for v in sp.values()):
+                        self._spec_cache[(layer_id, s['id'])] = (lyr.name(), sp, npx)
+                        self._spectra[s['id']] = (lyr.name(), sp, npx)
+            finally:
+                QApplication.restoreOverrideCursor()
+        fora = [s['id'] for s in samples if s['id'] not in self._spectra]
+        msg = (f'Assinatura espectral de "{lyr.name()}" ({n} banda(s)). Quadrados e polígonos: média '
+               'dos pixels com centro dentro da amostra; pontos: o pixel do ponto.')
+        if fora:
+            msg += f' Fora da imagem ou sem dado: {", ".join(str(x) for x in fora)}.'
+        if erros:
+            msg += f' {len(erros)} erro(s): {erros[0]}'
+        self.lbl_spec.setText(msg)
+        self._redraw_spectral()
+
+    def _series_from_images(self, falhas, start, end):
+        """
+        Time series of the samples the WTSS did not answer, read from the S2-16D image files
+        (one file per date and band, only the pixel of each sample is downloaded).
+        """
+        restantes = list(falhas)
+        while restantes:
+            s0, key0, _ = restantes[0]
+            try:
+                self.lbl_status.setText('WTSS indisponível: buscando as imagens do BDC do período...')
+                QApplication.processEvents()
+                items = cube_items(key0[2], key0[3], start, end)
+            except Exception:
+                return
+            if not items:
+                return
+            x0, y0, x1, y1 = items[0][2] or (-180, -90, 180, 90)
+            grupo = [r for r in restantes if x0 <= r[1][2] <= x1 and y0 <= r[1][3] <= y1] or restantes[:1]
+            restantes = [r for r in restantes if r not in grupo]
+            # only the checked bands/indices (each one is a file per date)
+            wanted = set(self.wanted_attributes())
+            attrs = sorted({a for _, k, _ in grupo for a in k[1] if a in wanted} or
+                           {a for _, k, _ in grupo for a in k[1]})
+            wkts = [f'POINT({k[2]} {k[3]})' for _, k, _ in grupo]
+            jobs = [(i, a, it[3].get(a)) for i, it in enumerate(items) for a in attrs if it[3].get(a)]
+            res = {}
+            with ThreadPoolExecutor(max_workers=16) as pool:
+                fut = {(i, a): pool.submit(raster_means, '/vsicurl/' + href, 1, wkts, REFLECTANCE_SCALE, 0.0)
+                       for i, a, href in jobs}
+                while any(not f.done() for f in fut.values()):
+                    done = sum(1 for f in fut.values() if f.done())
+                    self.lbl_status.setText(f'WTSS indisponível: lendo as imagens do BDC '
+                                            f'({done} de {len(fut)} arquivos)...')
+                    QApplication.processEvents()
+                    time.sleep(0.05)
+                for k, f in fut.items():
+                    try:
+                        res[k] = f.result()
+                    except Exception:
+                        res[k] = [(None, 0)] * len(grupo)
+            dates = [date(int(it[0][:4]), int(it[0][5:7]), int(it[0][8:10])) for it in items]
+            for j, (s, key, _) in enumerate(grupo):
+                values = {}
+                for a in attrs:
+                    vals = []
+                    for i in range(len(items)):
+                        v = res.get((i, a), [(None, 0)] * len(grupo))[j][0]
+                        vals.append(v if v is not None and -1.0 <= v <= 1.0 else None)
+                    values[a] = vals
+                if any(v is not None for vs in values.values() for v in vs):
+                    self._cache[key] = (dates, values)
+                    self._from_images += 1
 
     # ------------------------------------------------------------------ selection
     def _refresh_list(self):
@@ -577,6 +948,7 @@ class TimeSeriesPanel(QWidget):
         self.btn_show_all.setEnabled(sample_id is not None)
         self._refresh_list()
         self.redraw()
+        self._redraw_spectral()
         if sample_id is not None and self.on_focus is not None:
             s = next((x for x in self._samples if x['id'] == sample_id), None)
             if s is not None:
@@ -636,7 +1008,7 @@ class TimeSeriesPanel(QWidget):
                 ax.set_title(f'{s["id"]} · {s["label"]}', fontsize=8, color='#888888')
         ax.set_ylabel(label_attr, fontsize=8)
         if is_index(attr):
-            ax.set_ylim(-0.2, 1.0)
+            ax.set_ylim(_index_floor(ax), 1.0)
         else:
             ax.set_ylim(bottom=0)
         ax.grid(True, alpha=0.3)
@@ -690,7 +1062,7 @@ class TimeSeriesPanel(QWidget):
         com_indice = any(is_index(n) for n in self.wanted_attributes())
         ax.set_ylabel('Reflectância / índice' if com_indice else 'Reflectância', fontsize=8)
         if com_indice:
-            ax.set_ylim(-0.2, 1.0)
+            ax.set_ylim(_index_floor(ax), 1.0)
         else:
             ax.set_ylim(bottom=0)
         ax.grid(True, alpha=0.3)
@@ -705,3 +1077,180 @@ class TimeSeriesPanel(QWidget):
         self.figure.autofmt_xdate()
         _theme_axes(self.figure, ax)
         self.canvas.draw_idle()
+
+    def _band_labels(self, ax, xs):
+        """
+        Band names under the spectral chart, vertical. Close bands (red edge, B08/B8A) are
+        spread apart in screen pixels, from the real chart width, and tied to their true
+        wavelength by a thin line. Offsets are in points, so they do not depend on the height.
+        """
+        fig = self.fig_spec
+        try:
+            fig.tight_layout()
+        except Exception:
+            pass
+        w_px = max(ax.get_position().width * fig.get_figwidth() * fig.dpi, 50.0)
+        px_nm = w_px / (2260 - 420)
+        nome_px = 6 * 1.3 * fig.dpi / 72 + 2      # a vertical 6 pt name is ~1.3 lines wide
+        # positions in pixels from the left of the chart
+        alvo = [(x - 420) * px_nm for x in xs]
+        pos = []
+        for a in alvo:
+            pos.append(max(a, pos[-1] + nome_px) if pos else a)
+        excesso = pos[-1] - min(alvo[-1], w_px - nome_px / 2)
+        if excesso > 0:
+            pos = [p - excesso for p in pos]
+            for i in range(len(pos) - 1, 0, -1):
+                pos[i - 1] = min(pos[i - 1], pos[i] - nome_px)
+        pt_por_px = 72 / fig.dpi
+        for x, a, p, (b, nm, _) in zip(xs, alvo, pos, SPECTRAL_BANDS):
+            dx = (p - a) * pt_por_px
+            ax.annotate(f'{b} {nm}', xy=(x, 0), xycoords=('data', 'axes fraction'),
+                        xytext=(dx, -4), textcoords='offset points',
+                        fontsize=6, ha='center', va='top', rotation=90, annotation_clip=False, gid='banda',
+                        arrowprops=None if abs(dx) < 0.5 else
+                        dict(arrowstyle='-', color='#999999', linewidth=0.6, shrinkA=0, shrinkB=0))
+
+    def _redraw_spectral(self):
+        """Spectral signature: bands on the x axis, one line per visible sample."""
+        if getattr(self, 'fig_spec', None) is None:
+            return
+        self.fig_spec.clear()
+        ax = self.fig_spec.add_subplot(111)
+        custom = self._spec_bands is not None
+        if custom:
+            keys = [i for i, _ in self._spec_bands]
+            labels = [lb for _, lb in self._spec_bands]
+        else:
+            keys = [b for b, _, _ in SPECTRAL_BANDS]
+            labels = [f'{b}\n{nm}' for b, nm, _ in SPECTRAL_BANDS]
+        # BDC: x in nanometres (spacing proportional to the wavelength); user image: band order
+        xs = list(range(len(keys))) if custom else [nm for _, nm, _ in SPECTRAL_BANDS]
+        shown = 0
+        h_amostra, h_idx = [], {i: [] for i in SPECTRAL_INDICES}
+        for s in self._visible_samples():
+            sp = self._spectra.get(s['id'])
+            if not sp:
+                continue
+            ys = [sp[1].get(k) for k in keys]
+            if all(v is None for v in ys):
+                continue
+            if not custom:
+                ys = [v * 100 if v is not None else None for v in ys]   # reflectance in %
+            color = s['color'] if QColor(s['color']).lightness() < 235 else '#888888'
+            px = [x for x, v in zip(xs, ys) if v is not None]
+            py = [v for v in ys if v is not None]
+            npx = sp[2] if len(sp) > 2 else 1
+            line, = ax.plot(px, py, color=color, linewidth=1.8, marker='o', markersize=3.5,
+                            label=f'{s["id"]} · {s["label"]} ({npx} px)')
+            h_amostra.append(line)
+            if not custom:
+                for idx in SPECTRAL_INDICES:
+                    v = sp[1].get(idx)
+                    txt = f'{v:.2f}'.replace('.', ',') if v is not None else 'sem dado'
+                    h_idx[idx].append(Line2D([], [], linestyle='None', marker='s', markersize=7,
+                                             markerfacecolor=INDEX_COLORS[idx], markeredgecolor=INDEX_COLORS[idx],
+                                             label=f'{idx}: {txt}'))
+            shown += 1
+        if not custom:
+            # 20 m bands shaded, so the two resolutions are told apart
+            for x, (_, _, res) in zip(xs, SPECTRAL_BANDS):
+                if res == 20:
+                    ax.axvspan(x - 15, x + 15, color='#8A93A2', alpha=0.18, linewidth=0)
+            ax.set_xlim(420, 2260)
+            ax.set_xticks(xs)
+            ax.set_xticklabels([])
+            ax.tick_params(axis='x', length=3)
+            # band names are placed later (_band_labels), once the chart width is known; below
+            # them, at fixed distances in points: axis title, then the legend
+            ax.set_xlabel('Comprimento de onda (nm)', fontsize=7, labelpad=_BAND_LABEL_PT + 4)
+        elif xs:
+            passo = max(1, len(xs) // 12)
+            ax.set_xticks(xs[::passo])
+            ax.set_xticklabels([str(lb)[:14] for lb in labels[::passo]], fontsize=6.5,
+                               rotation=0 if not custom or len(xs) <= 6 else 45,
+                               ha='center' if not custom or len(xs) <= 6 else 'right')
+            ax.set_xlim(-0.5, len(xs) - 0.5)
+        if not custom:
+            ax.set_ylim(bottom=0)
+        ax.set_ylabel('Valor do pixel' if custom else 'Reflectância (%)', fontsize=8)
+        ax.tick_params(labelsize=7)
+        if custom:
+            ax.set_title(self.combo_img.currentText(), fontsize=8, color='#888888')
+        elif self.viewed_image:
+            ax.set_title(f'Imagem de {_br(self.viewed_image[1])} (faixa cinza = bandas de 20 m)',
+                         fontsize=8, color='#888888', wrap=True)   # wraps in a narrow panel
+        if not custom:
+            if shown:
+                # legend below the axis title, at a fixed distance (points) from the chart bottom:
+                # samples only (NDVI and NBR are in the boxes)
+                desce = ScaledTranslation(0, -(_BAND_LABEL_PT + 3 + 4 + 12) / 72, self.fig_spec.dpi_scale_trans)
+                ax.legend(handles=h_amostra, fontsize=6, loc='upper center', bbox_to_anchor=(0.5, 0),
+                          bbox_transform=ax.transAxes + desce, ncol=2, frameon=False,
+                          handletextpad=0.4, columnspacing=1.2)
+            self._band_labels(ax, xs)
+        if shown and not custom:
+            # NDVI and NBR of each sample in coloured boxes inside the chart (top left). The
+            # layout is settled first, so the boxes are sized from the real chart area.
+            fig = self.fig_spec
+            try:
+                fig.tight_layout()
+            except Exception:
+                pass
+            pos = ax.get_position()
+            w_ax = max(pos.width * fig.get_figwidth() * fig.dpi, 60.0)
+            h_ax = max(pos.height * fig.get_figheight() * fig.dpi, 60.0)
+            fs = 7.5
+            char_px = fs * 0.62 * fig.dpi / 72          # bold digits/letters, a bit generous
+            max_chars = max(int(w_ax * 0.93 / char_px), 14)
+            vis = [s for s in self._visible_samples() if self._spectra.get(s['id'])]
+            textos = []
+            for idx in SPECTRAL_INDICES:
+                partes = []
+                for s in vis:
+                    v = self._spectra[s['id']][1].get(idx)
+                    txt = f'{v:.2f}'.replace('.', ',') if v is not None else 's/d'
+                    partes.append(txt if len(vis) == 1 else f'{s["id"]}: {txt}')
+                # several samples: break the line before it leaves the chart
+                linhas, atual = [], f'{idx}: '
+                for i, p in enumerate(partes):
+                    cand = atual + ('' if i == 0 else '   ') + p
+                    if i and len(cand) > max_chars:
+                        linhas.append(atual)
+                        atual = ' ' * (len(idx) + 2) + p
+                    else:
+                        atual = cand
+                linhas.append(atual)
+                textos.append('\n'.join(linhas))
+            # free space on top for the boxes, so they never cover the lines
+            linha_px = fs * 1.2 * fig.dpi / 72
+            pad_px = fs * 0.35 * 2 * fig.dpi / 72 + 4
+            if len(vis) == 1:
+                caixas_px = linha_px + pad_px
+            else:
+                caixas_px = sum(t.count('\n') + 1 for t in textos) * linha_px + len(textos) * pad_px
+            frac = min((caixas_px + 0.04 * h_ax + 6) / h_ax, 0.75)
+            top = max((max(l.get_ydata()) for l in ax.get_lines() if len(l.get_ydata())), default=1.0)
+            ax.set_ylim(0, top / (1 - frac))
+            prev = None
+            for k, (idx, txt) in enumerate(zip(SPECTRAL_INDICES, textos)):
+                box = dict(boxstyle='round,pad=0.35', facecolor=INDEX_COLORS[idx], edgecolor='none', alpha=0.95)
+                kw = dict(fontsize=fs, fontweight='bold', color='white', ha='left', bbox=box)
+                if prev is None:
+                    prev = ax.text(0.02, 0.96, txt, transform=ax.transAxes, va='top', **kw)
+                elif len(vis) == 1:
+                    # one sample: NBR box right next to the NDVI box
+                    prev = ax.annotate(txt, xy=(1, 0.5), xycoords=prev, xytext=(8, 0),
+                                       textcoords='offset points', va='center', **kw)
+                else:
+                    # several samples: right below the previous box, whatever its height
+                    prev = ax.annotate(txt, xy=(0, 0), xycoords=prev, xytext=(0, -6),
+                                       textcoords='offset points', va='top', **kw)
+        elif shown:
+            ax.legend(fontsize=6, loc='upper center', bbox_to_anchor=(0.5, -0.24 if len(xs) <= 6
+                      else -0.38), ncol=2, frameon=False)
+        else:
+            ax.text(0.5, 0.5, 'Carregue amostras para ver a assinatura espectral', ha='center',
+                    va='center', transform=ax.transAxes, color='#8A93A2', fontsize=9)
+        _theme_axes(self.fig_spec, ax)
+        self.canvas_spec.draw_idle()

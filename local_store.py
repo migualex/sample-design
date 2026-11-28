@@ -144,8 +144,14 @@ def py_value(v):
 # ═══════════════════════════════════════════════════════════════════════
 # Suggested paths and registry of packages in progress (paths only)
 # ═══════════════════════════════════════════════════════════════════════
-def suggested_filename(username, tile, fase):
-    """Default package name: workspace_<tile>.gpkg (user and phase are stored inside)."""
+def suggested_filename(username, tile, fase, prodes=False):
+    """Default package name (user and phase are stored inside): workspace_doutorado_<tile>
+    for the doutorado mode, workspace_prodes_<tile> for PRODES projects, otherwise
+    workspace_<tile>. The two names never collide, so one never replaces the other."""
+    if fase == 'disciplina':
+        return f'workspace_doutorado_{_slug(tile)}.gpkg'
+    if prodes:
+        return f'workspace_prodes_{_slug(tile)}.gpkg'
     return f'workspace_{_slug(tile)}.gpkg'
 
 
@@ -242,6 +248,8 @@ class WorkPackage:
         for path in registry_for_tile(tile):
             wp = cls(path)
             try:
+                if wp.exists() and wp.get_meta('fase') == 'disciplina':
+                    continue   # disciplina packages do not depend on the API cells
                 if wp.exists() and wp.get_meta('status', PKG_EM_ANDAMENTO) == PKG_EM_ANDAMENTO:
                     wp.set_meta({'status': PKG_LIMPO, 'limpo_em': _now()})
                     n += 1
@@ -263,6 +271,8 @@ class WorkPackage:
             try:
                 if not wp.exists() or wp.get_meta('status', PKG_EM_ANDAMENTO) != PKG_EM_ANDAMENTO:
                     continue
+                if wp.get_meta('fase') == 'disciplina':
+                    continue   # disciplina packages do not depend on the API cells
                 if alvo & {str(c) for c in wp.cell_ids()}:
                     wp.set_meta({'status': PKG_LIMPO, 'limpo_em': _now()})
                     registry_remove(wp.path)
