@@ -2,6 +2,7 @@
 # Created by Miguel Alexandre da Cunha
 
 import os
+import re
 import math
 import json
 import time
@@ -47,7 +48,7 @@ from .login_dialog import LoginDialog
 from .api_local  import PantanalVSApi, ApiError, geojson_to_wkt, now_iso
 from .api_endpoint import (ApiEndpointDialog, ApiEndpointWidget, apply_saved_endpoint,
                            save_endpoint)
-from .bdc_images  import (load_tile_images, remove_images, IMAGE_YEARS, LAYER_PROP as IMAGES_PROP,
+from .bdc_images  import (load_tile_images, remove_images, IMAGE_YEARS, LAYER_PROP as IMAGES_PROP, DATE_PROP,
                           best_aligned_composites, load_tile_composites)
 from . import terraclass
 from .prodes_masks import (fetch_tile_mask, write_mask, style_mask, add_above_images,
@@ -694,7 +695,12 @@ class SamplerDock(QDockWidget):
         # API projects (Pantanal VS, Amazônia NF): API + SQLite package. The _vs_*
         # methods below serve every API project, not only Pantanal VS.
         self.vs_api = PantanalVSApi()
-        self.point_layer = None  # point samples of the package (projects with point mode)
+        self.point_layer = None  # point samples of the package ("Coleta Disciplina")
+        # "Coleta Prodes" (squares/polygons -> API) or "Coleta Disciplina" (points, local only)
+        self._coleta = 'prodes'         # 'disciplina' = "Modo disciplina/doutorado" (checked before the tiles)
+        self.classes_prodes = []        # API class list (normal work)
+        self.classes_disciplina = []    # own list of the Disciplina points (this computer + package)
+        self._can_manage_prodes = False # cached: class editor of the API list allowed
         self.analysis_date = None  # datetime.date chosen before saving the package
         self._vs_conns = []  # (signal, slot) wired on the package layers
         self._vs_restored_workspace = False
@@ -732,6 +738,15 @@ class SamplerDock(QDockWidget):
     def unload(self):
         self._refresh_timer.stop()
         try:
+            self._viewed_timer.stop()
+            QgsProject.instance().layerTreeRoot().visibilityChanged.disconnect(self._on_tree_visibility)
+        except (AttributeError, TypeError, RuntimeError):
+            pass
+        try:
+            self.ts_panel.unload()
+        except (AttributeError, RuntimeError):
+            pass
+        try:
             remove_images()
         except Exception:
             pass
@@ -745,7 +760,11 @@ class SamplerDock(QDockWidget):
 
     @staticmethod
     def _layer_ok(layer):
-        return layer and not sip.isdeleted(layer)
+        # no truthiness test on the layer itself: a deleted wrapper raises on it
+        try:
+            return layer is not None and not sip.isdeleted(layer)
+        except (RuntimeError, TypeError):
+            return False
 
     def _is_vs_project(self):
         return self.biome == VS_BIOME and self.project_type == VS_PROJECT
@@ -767,11 +786,39 @@ class SamplerDock(QDockWidget):
 
     def _draw_modes(self):
         cfg = self._api_cfg()
+        if self._in_disciplina():
+            return ('point',)
         return tuple(cfg['modos']) if cfg and not self._is_local_geopackage else DEFAULT_DRAW_MODES
 
-    def _sample_layers(self):
-        """Valid sample layers of the session: polygons/squares and, if any, points."""
+    def _has_disciplina(self):
+        """The logged user may use the "Modo disciplina/doutorado" (API_PROJECTS[...]['disciplina'])."""
+        cfg = self._api_cfg()
+        if not cfg or self._is_local_geopackage or self.audit_mode or not self.user_info:
+            return False
+        return self.user_info.get('username') in (cfg.get('disciplina') or {}).get('usuarios', ())
+
+    def _in_disciplina(self):
+        """Disciplina/doutorado mode in use: free access to the tiles, points only, nothing
+        is locked, sent or recorded in the database."""
+        return self._coleta == 'disciplina' and self._has_disciplina()
+
+    def _all_sample_layers(self):
+        """Every sample layer of the package: polygons/squares and, if any, points."""
         return [lyr for lyr in (self.layer, self.point_layer) if self._layer_ok(lyr)]
+
+    def _sample_layers(self):
+        """Sample layers in use: the points in the disciplina mode, the polygons otherwise."""
+        lyrs = self._all_sample_layers()
+        if self._in_disciplina():
+            return [lyr for lyr in lyrs if lyr is self.point_layer]
+        return [lyr for lyr in lyrs if lyr is not self.point_layer]
+
+    def _api_layers(self):
+        """Layers uploaded to the API: the polygons/squares of a normal package. A disciplina
+        package uploads nothing."""
+        if self._in_disciplina():
+            return []
+        return [self.layer] if self._layer_ok(self.layer) else []
 
     def _api_fields(self):
         """Sample fields sent to/read from the API for the current project."""
@@ -875,12 +922,15 @@ class SamplerDock(QDockWidget):
             self.classes = list(CLASSES_POR_BIOMA.get((self.biome, self.project_type), []))
         else:
             self.classes = self.db.get_custom_classes(self.biome, self.project_type, username)
+        self._coleta = 'prodes'
+        self.classes_prodes = list(self.classes)
 
         self.counts = {c[0]: 0 for c in self.classes}
         is_admin = self.user_info.get('is_admin', False) and not self._is_local_geopackage
         self.btn_manage_users.setVisible(is_admin)
         # class list: administrators and auditors, in every project (API or PostgreSQL)
-        self.btn_manage_classes.setVisible(self._can_manage_classes())
+        self._can_manage_prodes = self._can_manage_classes()
+        self.btn_manage_classes.setVisible(self._can_manage_prodes)
 
         # API projects: fixed max scale
         cfg = self._api_cfg() if self._is_api_project() else None
@@ -919,6 +969,11 @@ class SamplerDock(QDockWidget):
         self.btn_finish_work.setVisible(False)
         self.btn_save_workspace.setVisible(False)
         self.lbl_pacote.setVisible(False)
+        # "Modo disciplina/doutorado": unchecked at every login, only for its users
+        self._set_disciplina_check(False)
+        self.chk_disciplina.setVisible(self._has_disciplina())
+        self.chk_disciplina.setEnabled(True)
+        self.btn_export_disc.setVisible(False)
         # "Connect" and "Série temporal" tabs: API projects only
         self.connect_nav.set_enabled(self._is_api_project())
         self.main_tabs.setTabEnabled(TAB_IMAGENS, self._is_api_project())
@@ -1056,6 +1111,12 @@ class SamplerDock(QDockWidget):
             self.btn_reclass.setVisible(False)
             self.btn_manage_users.setVisible(False)
             self.btn_manage_classes.setVisible(False)
+            self._set_disciplina_check(False)
+            self.classes_prodes = []
+            self.classes_disciplina = []
+            self._can_manage_prodes = False
+            self.chk_disciplina.setVisible(False)
+            self.btn_export_disc.setVisible(False)
             self._apply_draw_modes(DEFAULT_DRAW_MODES)
             self._set_size_row_visible(True)
             self.grp_grade.setVisible(False)
@@ -1144,7 +1205,8 @@ class SamplerDock(QDockWidget):
             QMessageBox.warning(parent or self, title, msg)
             return False
         if self.user_info:
-            self.btn_manage_classes.setVisible(self._can_manage_classes())
+            self._can_manage_prodes = self._can_manage_classes()
+            self.btn_manage_classes.setVisible(self._can_manage_prodes or self._in_disciplina())
         self._log(f'API conectada: {url}')
         return True
 
@@ -1297,8 +1359,22 @@ class SamplerDock(QDockWidget):
         nome_usuario = self.user_info.get('nome_completo') or self.user_info['username']
         row_fields.addLayout(_field('Usuário', nome_usuario))
         row_fields.addLayout(_field('Projeto', self.project_type or ''))
-        row_fields.addLayout(_field('Fase', 'Auditoria' if self.audit_mode else 'Interpretação'))
+        def fase_texto():
+            return ('Doutorado' if self._in_disciplina()
+                    else 'Auditoria' if self.audit_mode else 'Interpretação')
+        col_fase = _field('Fase', fase_texto())
+        combo_fase = col_fase.itemAt(1).widget()
+        row_fields.addLayout(col_fase)
         p0.addLayout(row_fields)
+
+        # "Modo disciplina/doutorado": chosen here, before the cells (users allowed only).
+        # Free access: nothing is locked or changed in the API.
+        chk_disc = QCheckBox('Modo doutorado')
+        chk_disc.setObjectName('chk_disciplina_dialogo')
+        chk_disc.setToolTip(self.chk_disciplina.toolTip())
+        chk_disc.setChecked(self._in_disciplina())
+        chk_disc.setVisible(self._has_disciplina())
+        p0.addWidget(chk_disc)
 
         sep0 = QFrame(); sep0.setFrameShape(QFrame.Shape.HLine); sep0.setStyleSheet(f'color:{C_BORDER}; max-height:1px;')
         p0.addWidget(sep0)
@@ -1582,7 +1658,9 @@ class SamplerDock(QDockWidget):
             for c in current_cells:
                 oid = c['cell_oid']
 
-                if self.audit_mode:
+                if self._in_disciplina():
+                    pre_checked = False          # any cell may be chosen; none comes ticked
+                elif self.audit_mode:
                     if c.get('finished_1') and not c.get('finished_2'):
                         pre_checked = (c.get('analyst_2') == username)
                     else:
@@ -1669,16 +1747,21 @@ class SamplerDock(QDockWidget):
 
         grid_canvas.cellToggled.connect(on_canvas_cell_toggled)
 
-        admin_can_unlock = bool(self.is_admin and self._is_api_project()
-                                and hasattr(backend, 'reset_cell'))
-        can_clear_tile = bool(self.is_admin and self._is_api_project()
-                              and hasattr(backend, 'reset_tile_cells'))
-
-        can_reopen = bool((self.audit_mode or self.is_admin) and self._is_api_project()
-                          and hasattr(backend, 'reopen_cell'))
+        # disciplina mode: no button that changes cells or samples of the other users
+        admin_can_unlock0 = bool(self.is_admin and self._is_api_project()
+                                 and hasattr(backend, 'reset_cell'))
+        can_clear_tile0 = bool(self.is_admin and self._is_api_project()
+                               and hasattr(backend, 'reset_tile_cells'))
+        can_reopen0 = bool((self.audit_mode or self.is_admin) and self._is_api_project()
+                           and hasattr(backend, 'reopen_cell'))
 
         def update_nav_state():
+            disc = self._in_disciplina()
+            admin_can_unlock = admin_can_unlock0 and not disc
+            can_clear_tile = can_clear_tile0 and not disc
+            can_reopen = can_reopen0 and not disc
             idx = stack.currentIndex()
+            chk_disc.setEnabled(idx == 0)          # the mode is fixed once the cells are listed
             btn_reopen.setVisible(can_reopen and idx == 1)
             btn_reopen_tile.setVisible(can_reopen and idx == 0)
             btn_reopen_tile.setEnabled(get_selected_tile_name() is not None)
@@ -1693,7 +1776,16 @@ class SamplerDock(QDockWidget):
 
         tile_table.itemSelectionChanged.connect(update_nav_state)
 
+        def on_chk_disc(checked):
+            # same as the panel check: mode, drawing modes and classes follow at once
+            self.chk_disciplina.setChecked(bool(checked))
+            combo_fase.setItemText(0, fase_texto())
+            update_nav_state()
+
+        chk_disc.toggled.connect(on_chk_disc)
+
         def lock_selected_cells_and_finish():
+            disciplina = self._in_disciplina()
             tile_name = self.pantanal_vs_current_tile
             if not tile_name:
                 return
@@ -1705,13 +1797,22 @@ class SamplerDock(QDockWidget):
 
             pacote = (None, False, None)
             if self._is_api_project():
-                fase = 'auditoria' if self.audit_mode else 'interpretacao'
+                fase = ('disciplina' if disciplina else
+                        'auditoria' if self.audit_mode else 'interpretacao')
                 pacote = self._vs_choose_package(tile_name, fase, dlg)
                 if not pacote[0]:
                     return  # no saved package, no lock
 
             interpreters = {}
-            if self.audit_mode:
+            if disciplina:
+                # free access: the cells are only read (geometry); no lock, no API write
+                self.pantanal_vs_locked_cells = selected
+                self.pantanal_vs_locked_cell_geoms = [QgsGeometry.fromWkt(backend.get_cell_geom(oid))
+                                                      for oid in selected]
+                self.audit_interpreter = None
+                self.lbl_grade_info.setText(f'Tile: {tile_name}  |  Células: {", ".join(selected)} '
+                                            '(doutorado)')
+            elif self.audit_mode:
                 for oid in selected:
                     interpreter = None
                     for c in current_cells:
@@ -1761,7 +1862,8 @@ class SamplerDock(QDockWidget):
                 self.canvas.zoomScale(self.max_scale)
                 self._add_grid_boundary_layer(tile_name, selected)
             dlg.accept()
-            self._log(f'Células bloqueadas: {selected}')
+            self._log(f'Células selecionadas (doutorado, sem bloqueio): {selected}' if disciplina
+                      else f'Células bloqueadas: {selected}')
 
         def go_next():
             idx = stack.currentIndex()
@@ -2129,7 +2231,7 @@ class SamplerDock(QDockWidget):
         self._vs_cleanup_terraclass()
         self._remove_layers_named(*VS_LAYER_NAMES)
         self._vs_disconnect_layers()
-        for lyr in self._sample_layers():
+        for lyr in self._all_sample_layers():
             QgsProject.instance().removeMapLayer(lyr)
         self.layer = None
         self.layer_id = None
@@ -2140,7 +2242,7 @@ class SamplerDock(QDockWidget):
     def _vs_connect_layers(self):
         """Wires counters, deletion log and change flags on every package sample layer."""
         self._vs_disconnect_layers()
-        for lyr in self._sample_layers():
+        for lyr in self._all_sample_layers():
             before = partial(self._vs_before_commit, lyr)
             for sig, slot in ((lyr.committedFeaturesAdded, self._on_layer_edits_committed),
                               (lyr.committedFeaturesRemoved, self._on_layer_edits_committed),
@@ -2169,7 +2271,8 @@ class SamplerDock(QDockWidget):
         username = self.user_info['username']
         existente = registry_find(username, tile_name, fase)
         sugestao = existente or os.path.join(default_dir(),
-                                             suggested_filename(username, tile_name, fase))
+                                             suggested_filename(username, tile_name, fase,
+                                                                prodes=bool((self._api_cfg() or {}).get('ano_prodes'))))
 
         dlg = QDialog(parent)
         dlg.setWindowTitle('Pacote SQLite da tarefa')
@@ -2180,10 +2283,16 @@ class SamplerDock(QDockWidget):
         ttl = QLabel('Onde salvar o pacote desta tarefa?')
         ttl.setStyleSheet(f'font-size:11pt; font-weight:700; color:{C_TEXT};')
         lay.addWidget(ttl)
-        txt = QLabel(
-            (f'Tile {tile_name} · {"Auditoria" if fase == "auditoria" else "Interpretação"}\n\n'
-             'O trabalho fica salvo neste arquivo (.gpkg) enquanto você coleta. As amostras '
-             'são enviadas à API a partir dele, e ele serve para continuar o trabalho depois.'))
+        if fase == 'disciplina':
+            texto = (f'Tile {tile_name} · Doutorado\n\n'
+                     'Os pontos ficam salvos só neste arquivo (.gpkg): nada é enviado ao banco e '
+                     'nenhuma célula é bloqueada. Exporte os pontos em GeoPackage quando terminar. '
+                     'O arquivo também serve para continuar o trabalho depois.')
+        else:
+            texto = (f'Tile {tile_name} · {"Auditoria" if fase == "auditoria" else "Interpretação"}\n\n'
+                     'O trabalho fica salvo neste arquivo (.gpkg) enquanto você coleta. As amostras '
+                     'são enviadas à API a partir dele, e ele serve para continuar o trabalho depois.')
+        txt = QLabel(texto)
         txt.setWordWrap(True)
         txt.setStyleSheet(f'color:{C_MUTED}; font-size:8.5pt;')
         lay.addWidget(txt)
@@ -2286,18 +2395,21 @@ class SamplerDock(QDockWidget):
         cells, tile and samples layers.
         """
         username = self.user_info['username']
-        fase = 'auditoria' if self.audit_mode else 'interpretacao'
+        disciplina = self._in_disciplina()
+        fase = 'disciplina' if disciplina else 'auditoria' if self.audit_mode else 'interpretacao'
         try:
             wp = WorkPackage(path)
             meta = {
-                'versao_plugin': '0.71',
+                'versao_plugin': '0.76',
                 'api_url': self.vs_api.client.base_url,
                 'username': username,
                 'nome_completo': self.user_info.get('nome_completo') or username,
                 'bioma': self.biome, 'projeto': self.project_type,
                 'fase': fase, 'tile': tile_name,
-                'classes': json.dumps(self.classes, ensure_ascii=False),
+                'classes': json.dumps(self.classes_prodes or self.classes, ensure_ascii=False),
             }
+            if disciplina:
+                meta['classes_disciplina'] = json.dumps(self.classes_disciplina, ensure_ascii=False)
             if analysis_date:
                 meta['data_analise'] = analysis_date.isoformat()
                 self._set_analysis_date(analysis_date)
@@ -2305,7 +2417,7 @@ class SamplerDock(QDockWidget):
                 meta['interpretes'] = json.dumps(self.pantanal_vs_cell_interpreters)
             if not existed and self._session_pw:
                 meta['senha_salt'], meta['senha_hash'] = self._session_pw
-            wp.ensure_schema(meta, points='point' in self._draw_modes(),
+            wp.ensure_schema(meta, points=disciplina,
                              mask=bool((self._api_cfg() or {}).get('mascara')))
             cells = [(oid, g.asWkt()) for oid, g in
                      zip(cell_ids, self.pantanal_vs_locked_cell_geoms) if g is not None]
@@ -2314,7 +2426,8 @@ class SamplerDock(QDockWidget):
             registry_add(path, username, tile_name, fase)
         except Exception as e:
             return False, str(e)
-        return self._vs_attach_package(wp, cell_ids, existed, import_server=True)
+        # disciplina: the API samples of the cells are not downloaded (they are not his work)
+        return self._vs_attach_package(wp, cell_ids, existed, import_server=not disciplina)
 
     def _vs_attach_package(self, wp, cell_ids, existed, import_server=True):
         """Adds the package cells, tile and samples layers to the project."""
@@ -2322,6 +2435,13 @@ class SamplerDock(QDockWidget):
         if not ok_key:
             return False, msg_key
         username = self.user_info['username']
+        # the mode comes from the package: a disciplina package is always opened in that mode
+        disciplina_pkg = wp.get_meta('fase') == 'disciplina'
+        if disciplina_pkg and not self._has_disciplina():
+            return False, 'Este pacote é do modo doutorado, que não está liberado para este usuário.'
+        self._set_disciplina_check(disciplina_pkg)
+        if disciplina_pkg:
+            import_server = False
         restored = existed and self._vs_offer_workspace(wp)
         if not restored:
             self._vs_remove_work_layers()
@@ -2372,18 +2492,31 @@ class SamplerDock(QDockWidget):
         self.layer_id = lyr_am.id()
 
         self.point_layer = None
-        if 'point' in self._draw_modes():
+        pontos_antigos = 0
+        if disciplina_pkg:
+            # disciplina points: only in the package (the polygons layer stays hidden)
             if not wp.has_layer(LYR_PONTOS):
-                wp.ensure_schema(points=True)  # package created before points existed
+                wp.ensure_schema(points=True)
             lyr_pt = self._package_layer(wp, LYR_PONTOS) if restored else None
-            novo_pt = lyr_pt is None
-            if novo_pt:
-                lyr_pt = wp.open_layer(LYR_PONTOS, f'Pontos {self.project_type} [{username}]')
-            if lyr_pt is not None:
-                self.point_layer = lyr_pt
-                if novo_pt:
+            if lyr_pt is None:
+                lyr_pt = wp.open_layer(LYR_PONTOS, f'Pontos Doutorado [{username}]')
+                if lyr_pt is not None:
                     QgsProject.instance().addMapLayer(lyr_pt, False)
-                    QgsProject.instance().layerTreeRoot().insertLayer(0, lyr_pt)
+            if lyr_pt is not None:
+                lyr_pt.setName(f'Pontos Doutorado [{username}]')
+                self.point_layer = lyr_pt
+            self.classes_disciplina = []
+            self._load_disciplina_classes(wp)
+        else:
+            # normal package: points are no longer collected here. A package made by an older
+            # version may have a points layer: it leaves the map; its points are offered for
+            # export below, so nothing is lost
+            old_pt = self._package_layer(wp, LYR_PONTOS) if restored else None
+            if old_pt is not None:
+                QgsProject.instance().removeMapLayer(old_pt)
+            if wp.has_layer(LYR_PONTOS) and not wp.get_meta('pontos_antigos_avisado'):
+                tmp_pt = wp.open_layer(LYR_PONTOS)
+                pontos_antigos = tmp_pt.featureCount() if tmp_pt is not None else 0
 
         self._apply_style()
         self._configure_layer_visibility(self.is_admin and not self._is_local_geopackage)
@@ -2419,10 +2552,31 @@ class SamplerDock(QDockWidget):
         self._log(('Pacote SQLite retomado: ' if existed else 'Pacote SQLite salvo em: ') + wp.path)
         self.lbl_pacote.setVisible(True)
         self.btn_save_workspace.setVisible(True)
+        self._apply_coleta()   # disciplina: points on the map, polygons out; normal: polygons
         self._vs_update_pacote_label()
         self._sync_counts(username)
         self._refresh_filtros()
+        if pontos_antigos:
+            self._offer_old_points(wp, pontos_antigos)
         return True, None
+
+    def _offer_old_points(self, wp, n):
+        """Normal package with points collected by an older version: they are no longer
+        sent to the database, so the user may save them as a GeoPackage (asked once)."""
+        r = QMessageBox.question(
+            self, 'Pontos de versão anterior',
+            f'Este pacote tem {n} ponto(s) coletado(s) numa versão anterior do plugin.\n\n'
+            'Pontos não são mais enviados ao banco (agora só no modo doutorado). '
+            'Exportar esses pontos em GeoPackage agora?',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes)
+        if r == QMessageBox.StandardButton.Yes:
+            lyr = wp.open_layer(LYR_PONTOS, 'pontos')
+            if lyr is None or not self._export_points(lyr, 'pontos_versao_anterior'):
+                return   # not exported: asked again next time
+        try:
+            wp.set_meta({'pontos_antigos_avisado': now_iso()})
+        except Exception:
+            pass
 
     def _vs_open_package_dialog(self):
         """
@@ -2594,7 +2748,8 @@ class SamplerDock(QDockWidget):
         self.audit_interpreter = interpretes[0] if interpretes else None
         self._set_analysis_date(_parse_iso_date(meta.get('data_analise')))
         self._vs_reload_classes(meta, quiet=True)
-        sufixo = ' (auditoria)' if self.audit_mode else ''
+        sufixo = (' (doutorado)' if meta.get('fase') == 'disciplina'
+                  else ' (auditoria)' if self.audit_mode else '')
         self.lbl_grade_info.setText(
             f'Tile: {tile}  |  Células: {", ".join(self.pantanal_vs_locked_cells)}{sufixo}')
         ok, err = self._vs_attach_package(wp, self.pantanal_vs_locked_cells, True,
@@ -2633,7 +2788,7 @@ class SamplerDock(QDockWidget):
             return 0
         username = self.user_info['username']
         known = set()
-        for lyr in self._sample_layers():
+        for lyr in self._api_layers():
             known |= self.work_package.known_api_fids(lyr)
         novos_por_camada = {}
         if self.audit_mode:
@@ -2652,6 +2807,8 @@ class SamplerDock(QDockWidget):
                 if not wkt:
                     continue
                 g = QgsGeometry.fromWkt(wkt)
+                if g.type() == Qgis.GeometryType.Point:
+                    continue   # points are no longer API samples (Disciplina points are local)
                 cell = self._vs_cell_of(g)
                 if cell is None:
                     continue
@@ -2764,7 +2921,9 @@ class SamplerDock(QDockWidget):
         wp = self.work_package
         if not self._layer_ok(self.layer) or wp is None:
             return False, 'Nenhum pacote de trabalho aberto.'
-        for layer in self._sample_layers():
+        if self._in_disciplina() or wp.get_meta('fase') == 'disciplina':
+            return False, 'Pacote do modo doutorado: nada é enviado ao banco.'
+        for layer in self._api_layers():
             if layer.isEditable() and layer.isModified():
                 ans = QMessageBox.question(
                     self, 'Sample Design',
@@ -2797,7 +2956,7 @@ class SamplerDock(QDockWidget):
                 offline = 'indisponível' in str(e)
                 break
 
-        for layer in ([] if offline else self._sample_layers()):
+        for layer in ([] if offline else self._api_layers()):
             stop = self._vs_push_layer(layer, defaults, erros)
             enviadas += stop[0]
             atualizadas += stop[1]
@@ -2993,6 +3152,11 @@ class SamplerDock(QDockWidget):
         self.btn_select_grade.setEnabled(True)
         self._vs_remove_work_layers()
         self.work_package = None
+        # the "Modo disciplina/doutorado" check can be changed again (it keeps its state)
+        self.btn_export_disc.setVisible(False)
+        if self._has_disciplina():
+            self.chk_disciplina.setEnabled(True)
+            self._apply_coleta()
         self.canvas.refresh()
         self.total = 0
         self.counts = {c[0]: 0 for c in self.classes}
@@ -3038,7 +3202,41 @@ class SamplerDock(QDockWidget):
             QMessageBox.warning(self, 'Finalizar trabalho',
                                 'Algumas células não foram liberadas:\n' + '\n'.join(erros))
 
+    def _vs_end_disciplina(self):
+        """
+        "Encerrar atividade" of the disciplina mode: nothing is sent, unlocked or recorded in
+        the API (nothing was locked). The points may be exported; the package is closed.
+        """
+        n = self.point_layer.featureCount() if self._layer_ok(self.point_layer) else 0
+        r = QMessageBox.question(
+            self, 'Encerrar atividade',
+            f'Encerrar a atividade do doutorado?\n\nOs {n} ponto(s) não são enviados ao banco. '
+            'Exportar em GeoPackage antes de encerrar?',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Yes)
+        if r == QMessageBox.StandardButton.Cancel:
+            return
+        if r == QMessageBox.StandardButton.Yes and n and not self._export_disciplina():
+            return
+        for lyr in self._all_sample_layers():
+            if lyr.isEditable():
+                lyr.commitChanges()
+        wp = self.work_package
+        if wp is not None:
+            try:
+                wp.mark_cells_finished(list(self.pantanal_vs_locked_cells))
+                wp.set_meta({'status': PKG_FINALIZADO, 'finalizado_em': now_iso()})
+                registry_remove(wp.path)
+            except Exception as e:
+                self._log(f'Aviso ao atualizar o pacote: {e}')
+        self._vs_close_work_ui()
+        self._log('Atividade do doutorado encerrada. Nada foi enviado ao banco.')
+        if wp is not None:
+            self._log(f'Pacote: {wp.path}')
+
     def _vs_finish_work(self):
+        if self._in_disciplina():
+            return self._vs_end_disciplina()
         endpoint = self._vs_confirm_finish()
         if not endpoint:
             return
@@ -3071,7 +3269,7 @@ class SamplerDock(QDockWidget):
             return
 
         # audit: implicit agreement (label_audit = label), as in 0.69
-        for layer in (self._sample_layers() if self.audit_mode else []):
+        for layer in (self._api_layers() if self.audit_mode else []):
             i_la = layer.fields().indexOf('label_audit')
             i_st = layer.fields().indexOf('sync_status')
             changes = {}
@@ -3333,8 +3531,14 @@ class SamplerDock(QDockWidget):
     def _vs_update_pacote_label(self):
         if not hasattr(self, 'lbl_pacote') or self.work_package is None:
             return
+        if self._in_disciplina():
+            n = self.point_layer.featureCount() if self._layer_ok(self.point_layer) else 0
+            self.lbl_pacote.setText(f'Pacote (doutorado): {os.path.basename(self.work_package.path)}\n'
+                                    f'Pontos: {n} · não são enviados ao banco')
+            self.lbl_pacote.setToolTip(self.work_package.path)
+            return
         pend = alt = 0
-        for layer in self._sample_layers():
+        for layer in self._api_layers():
             for f in layer.getFeatures():
                 if py_value(f['api_fid']) is None:
                     pend += 1
@@ -3703,6 +3907,16 @@ class SamplerDock(QDockWidget):
         gv.addWidget(self.lbl_grade_info)
         h_grade = QVBoxLayout()  # stacked buttons: they always fit the panel width
         h_grade.setSpacing(6)
+        # "Modo disciplina/doutorado" (users of API_PROJECTS[...]['disciplina']): checked before
+        # selecting the tiles; free access to any tile, points only, nothing goes to the database
+        self.chk_disciplina = QCheckBox('Modo doutorado')
+        self.chk_disciplina.setToolTip(
+            'Acesso livre a qualquer tile, sem bloquear células nem interferir no trabalho dos '
+            'outros usuários. Coleta só de pontos, com as classes do Doutorado. Nada é enviado '
+            'ao banco: os pontos são exportados em GeoPackage.')
+        self.chk_disciplina.setVisible(False)
+        self.chk_disciplina.toggled.connect(self._on_disciplina_toggled)
+        h_grade.addWidget(self.chk_disciplina)
         self.btn_select_grade = QPushButton('Selecionar Tile / Células')
         self.btn_select_grade.setStyleSheet(_BTN_ACT)
         self.btn_select_grade.clicked.connect(self._on_select_grade_clicked)
@@ -4060,6 +4274,12 @@ class SamplerDock(QDockWidget):
 
         btn_undo = QPushButton('↩  Desfazer'); btn_undo.setStyleSheet(_BTN_ACT); btn_undo.clicked.connect(self._undo); lay.addWidget(btn_undo)
         btn_redo = QPushButton('↪  Refazer'); btn_redo.setStyleSheet(_BTN_ACT); btn_redo.clicked.connect(self._redo); lay.addWidget(btn_redo)
+        self.btn_export_disc = QPushButton('Exportar GeoPackage')   # Coleta Disciplina only
+        self.btn_export_disc.setStyleSheet(_BTN_ACT)
+        self.btn_export_disc.setToolTip('Salva os pontos do Doutorado em um arquivo GeoPackage.')
+        self.btn_export_disc.clicked.connect(lambda: self._export_disciplina())
+        self.btn_export_disc.setVisible(False)
+        lay.addWidget(self.btn_export_disc)
         self.btn_ref = QPushButton('↺  Atualizar mapa')
         self.btn_ref.setStyleSheet(_BTN_ACT)
         self.btn_ref.clicked.connect(self._manual_refresh)
@@ -4090,6 +4310,12 @@ class SamplerDock(QDockWidget):
 
         self.ts_panel = TimeSeriesPanel(self._ts_selected_samples, btn_style=_BTN_ACT)
         self.ts_panel.on_focus = self._ts_flash_sample
+        # the spectral signature follows the BDC image switched on in the map
+        self._viewed_timer = QTimer(self)
+        self._viewed_timer.setSingleShot(True)
+        self._viewed_timer.timeout.connect(self._update_viewed_date)
+        self._on_tree_visibility = lambda *_: self._viewed_timer.start(400)
+        QgsProject.instance().layerTreeRoot().visibilityChanged.connect(self._on_tree_visibility)
         tab_img = QWidget()
         tab_img.setObjectName('tabConnect')
         tab_img.setStyleSheet(f'QWidget#tabConnect {{ background:{C_BG}; }} QLabel {{ color:{C_TEXT}; }}')
@@ -4256,7 +4482,7 @@ class SamplerDock(QDockWidget):
         wp = self.work_package
         if wp is None:
             return
-        for lyr in self._sample_layers():
+        for lyr in self._all_sample_layers():
             if lyr.isEditable() and lyr.isModified():
                 QMessageBox.warning(self, 'Workspace', f'Salve as edições da camada "{lyr.name()}" '
                                     'antes de salvar o workspace.')
@@ -4292,9 +4518,31 @@ class SamplerDock(QDockWidget):
                 classes = None
         if classes is None:
             classes = list(CLASSES_POR_BIOMA.get((self.biome, self.project_type), []))
-        self._set_classes(classes)
+        self._set_classes(classes, 'prodes')
 
-    def _set_classes(self, classes):
+    def _set_classes(self, classes, coleta=None):
+        """
+        Stores the class list of a collection mode ('prodes' = API list, 'disciplina' = own
+        list of the points) and, when it is the mode in use, shows it in the panel.
+        """
+        classes = [tuple(c) for c in classes]
+        coleta = coleta or ('disciplina' if self._in_disciplina() else 'prodes')
+        if coleta == 'disciplina':
+            self.classes_disciplina = classes
+            self._save_disciplina_classes()
+        else:
+            self.classes_prodes = classes
+            if self.work_package is not None:
+                try:
+                    self.work_package.set_meta({'classes': json.dumps(classes, ensure_ascii=False)})
+                except Exception:
+                    pass
+        if coleta != ('disciplina' if self._in_disciplina() else 'prodes'):
+            return   # list of the other mode: shown when the user switches to it
+        self._show_classes(classes)
+
+    def _show_classes(self, classes):
+        """Class list in the combo, counters, layer style and value maps."""
         self.classes = [tuple(c) for c in classes]
         old = self.counts
         self.counts = {c[0]: old.get(c[0], 0) for c in self.classes}
@@ -4302,13 +4550,219 @@ class SamplerDock(QDockWidget):
         self._rebuild_counters_grid()
         self._apply_style()
         self._configure_layer_visibility(self.is_admin and not self._is_local_geopackage)
-        if self.work_package is not None:
-            try:
-                self.work_package.set_meta({'classes': json.dumps(self.classes, ensure_ascii=False)})
-            except Exception:
-                pass
         if self.user_info:
             self._sync_counts(self.user_info['username'])
+
+    # ---------------------------------------------------- Coleta Prodes / Coleta Disciplina
+    def _disciplina_key(self):
+        return f'SampleDesign/classes_disciplina/{self.user_info.get("username", "")}'
+
+    def _load_disciplina_classes(self, wp=None):
+        """Own class list of the Disciplina points: this computer, else the package, else a
+        copy of the Prodes list to start from."""
+        classes = None
+        for raw in (QgsSettings().value(self._disciplina_key(), ''),
+                    wp.get_meta('classes_disciplina') if wp is not None else None):
+            if not raw:
+                continue
+            try:
+                lst = [tuple(c) for c in json.loads(raw)]
+            except (ValueError, TypeError):
+                continue
+            if lst:
+                classes = lst
+                break
+        if classes is None:
+            classes = list(self.classes_prodes or self.classes)
+        self.classes_disciplina = classes
+        self._save_disciplina_classes()
+
+    def _save_disciplina_classes(self):
+        raw = json.dumps(self.classes_disciplina, ensure_ascii=False)
+        try:
+            QgsSettings().setValue(self._disciplina_key(), raw)
+        except Exception:
+            pass
+        if self.work_package is not None:
+            try:
+                self.work_package.set_meta({'classes_disciplina': raw})
+            except Exception:
+                pass
+
+    def _set_disciplina_check(self, checked):
+        """Sets the "Modo disciplina/doutorado" check (and the mode) without running the toggle."""
+        self._coleta = 'disciplina' if checked else 'prodes'
+        self.chk_disciplina.blockSignals(True)
+        self.chk_disciplina.setChecked(bool(checked))
+        self.chk_disciplina.blockSignals(False)
+        self._update_work_buttons()
+
+    def _update_work_buttons(self):
+        disc = self._coleta == 'disciplina'
+        self.btn_select_grade.setText('Selecionar Tile / Células (doutorado)' if disc
+                                      else 'Selecionar Tile / Células')
+        self.btn_finish_work.setText('Encerrar atividade' if disc else 'Finalizar Trabalho')
+
+    def _on_disciplina_toggled(self, checked):
+        """The check only changes before a package is open (it is disabled while one is)."""
+        if self.work_package is not None:
+            self._set_disciplina_check(self._coleta == 'disciplina')
+            return
+        self._coleta = 'disciplina' if checked else 'prodes'
+        self._update_work_buttons()
+        self._apply_coleta()
+        self._log('Modo doutorado: acesso livre aos tiles, só pontos, nada vai para o banco.'
+                  if checked else 'Modo normal: interpretação com bloqueio de células e envio ao banco.')
+
+    def _apply_coleta(self):
+        """Layers, drawing modes, classes and buttons of the mode in use (disciplina or normal)."""
+        if not self._has_disciplina():
+            self.btn_export_disc.setVisible(False)
+            return
+        disc = self._in_disciplina()
+        aberto = self.work_package is not None
+        self.chk_disciplina.setEnabled(not aberto)      # chosen before the tiles; fixed in the package
+        self.btn_export_disc.setVisible(disc and aberto)
+        if disc and not self.classes_disciplina:
+            self._load_disciplina_classes(self.work_package)
+        mostrar = None
+        if aberto:
+            self._vs_reopen_sample_layers()   # a layer removed by hand comes back from the package
+            mostrar, tirar = (self.point_layer, self.layer) if disc else (self.layer, self.point_layer)
+            # the layer not used leaves the Layers panel and the map. Its tree node is NOT
+            # removed: QGIS deletes a layer whose node leaves the tree.
+            self._set_layer_shown(tirar, False)
+            self._set_layer_shown(mostrar, True)
+        self._show_classes(self.classes_disciplina if disc else (self.classes_prodes or self.classes))
+        self._apply_draw_modes(self._draw_modes())
+        self._set_size_row_visible(not disc)   # the window size is for squares only
+        self.btn_manage_classes.setVisible(disc or self._can_manage_prodes)
+        if self._layer_ok(mostrar):
+            try:
+                self.iface.setActiveLayer(mostrar)
+            except Exception:
+                pass
+        if aberto:
+            self._refresh_filtros()
+            self._vs_update_pacote_label()
+
+    def _set_layer_shown(self, lyr, show):
+        """
+        Shows or hides a sample layer in the Layers panel and on the map WITHOUT removing it
+        from the project: hidden = private layer (QGIS does not list it) + not drawn.
+        """
+        if not self._layer_ok(lyr):
+            return
+        root = QgsProject.instance().layerTreeRoot()
+        node = root.findLayer(lyr.id())
+        if node is None and show:
+            node = root.insertLayer(0, lyr)
+        priv = QgsMapLayer.LayerFlag.Private
+        flags = lyr.flags()
+        privada = bool(flags & priv)
+        if show and privada:
+            # QGIS 4 (Python enum) and 3.x (QFlags): rebuild the value in the type of flags()
+            lyr.setFlags(type(flags)(int(flags) & ~int(priv)))
+        elif not show and not privada:
+            lyr.setFlags(flags | priv)
+        if node is not None:
+            node.setItemVisibilityChecked(show)
+
+    def _vs_reopen_sample_layers(self):
+        """Reopens from the package a sample layer that is no longer in the project."""
+        wp = self.work_package
+        if wp is None or not self.user_info:
+            return
+        prj = QgsProject.instance()
+        username = self.user_info['username']
+        def ausente(lyr):
+            return not self._layer_ok(lyr) or prj.mapLayer(lyr.id()) is None
+        mudou = False
+        if ausente(self.layer):
+            lyr = wp.open_layer(LYR_AMOSTRAS, f'{self.project_type} {self.biome} [{username}]')
+            if lyr is not None:
+                prj.addMapLayer(lyr, False)
+                prj.layerTreeRoot().insertLayer(0, lyr)
+                self.layer, self.layer_id, mudou = lyr, lyr.id(), True
+        if self._in_disciplina() and ausente(self.point_layer) and wp.has_layer(LYR_PONTOS):
+            lyr = wp.open_layer(LYR_PONTOS, f'Pontos Doutorado [{username}]')
+            if lyr is not None:
+                prj.addMapLayer(lyr, False)
+                prj.layerTreeRoot().insertLayer(0, lyr)
+                self.point_layer, mudou = lyr, True
+        if mudou:
+            self._vs_connect_layers()
+            self._log('Camada de amostras reaberta do pacote.')
+
+    def _export_disciplina(self):
+        """Saves the Disciplina points as a GeoPackage chosen by the user. True when saved."""
+        if not self._layer_ok(self.point_layer):
+            QMessageBox.warning(self, 'Exportar GeoPackage', 'Não há camada de pontos aberta.')
+            return False
+        return self._export_points(self.point_layer, 'pontos_doutorado')
+
+    def _export_points(self, lyr, prefixo):
+        """Saves a points layer of the package as a GeoPackage chosen by the user."""
+        if lyr.isEditable() and lyr.isModified() and not lyr.commitChanges(False):
+            QMessageBox.warning(self, 'Exportar GeoPackage', 'Salve as edições da camada de pontos antes.')
+            return False
+        if lyr.featureCount() == 0:
+            QMessageBox.information(self, 'Exportar GeoPackage', 'Nenhum ponto coletado ainda.')
+            return False
+        tile = self.pantanal_vs_current_tile or 'tile'
+        sugestao = os.path.join(os.path.dirname(self.work_package.path) if self.work_package else '',
+                                f'{prefixo}_{tile}_{QDate.currentDate().toString("yyyyMMdd")}.gpkg')
+        path, _ = QFileDialog.getSaveFileName(self, 'Exportar pontos em GeoPackage', sugestao,
+                                              'GeoPackage (*.gpkg)')
+        if not path:
+            return False
+        if not path.lower().endswith('.gpkg'):
+            path += '.gpkg'
+        # class names: Disciplina list first, then the project list (older packages)
+        nomes = {code: label for code, label, _ in (self.classes_prodes or [])}
+        nomes.update({code: label for code, label, _ in (self.classes_disciplina or [])})
+        out = QgsVectorLayer('Point?crs=EPSG:4674', 'pontos', 'memory')
+        S, D = QMetaType.Type.QString, QMetaType.Type.Double
+        campos = [('classe_cod', S), ('classe', S), ('analista', S), ('data', S), ('tile', S),
+                  ('celula', S), ('lon', D), ('lat', D)]
+        out.dataProvider().addAttributes([QgsField(n, t) for n, t in campos])
+        out.updateFields()
+        fn = lyr.fields().names()
+        tr = None
+        if lyr.crs().authid() != 'EPSG:4674':
+            tr = QgsCoordinateTransform(lyr.crs(), QgsCoordinateReferenceSystem('EPSG:4674'),
+                                        QgsProject.instance())
+        feats = []
+        for f in lyr.getFeatures():
+            if not f.hasGeometry():
+                continue
+            g = QgsGeometry(f.geometry())
+            if tr is not None:
+                g.transform(tr)
+            p = g.centroid().asPoint()
+            code = py_value(f['label']) if 'label' in fn else None
+            d = py_value(f['date']) if 'date' in fn else None
+            nf = QgsFeature(out.fields())
+            nf.setGeometry(QgsGeometry.fromPointXY(p))
+            nf.setAttributes([code, nomes.get(code, code),
+                              py_value(f['analyst']) if 'analyst' in fn else None,
+                              str(d)[:10] if d else None,
+                              py_value(f['tile']) if 'tile' in fn else None,
+                              str(py_value(f['cell_oid'])) if 'cell_oid' in fn and py_value(f['cell_oid']) is not None else None,
+                              round(p.x(), 7), round(p.y(), 7)])
+            feats.append(nf)
+        out.dataProvider().addFeatures(feats)
+        options = QgsVectorFileWriter.SaveVectorOptions()
+        options.driverName = 'GPKG'
+        options.fileEncoding = 'UTF-8'
+        options.layerName = prefixo
+        err = QgsVectorFileWriter.writeAsVectorFormatV3(out, path, QgsCoordinateTransformContext(), options)
+        if err[0] != QgsVectorFileWriter.NoError:
+            QMessageBox.critical(self, 'Exportar GeoPackage', f'Falha ao exportar:\n{err[1]}')
+            return False
+        self._log(f'{len(feats)} ponto(s) exportado(s): {path}')
+        QMessageBox.information(self, 'Exportar GeoPackage', f'{len(feats)} ponto(s) salvos em:\n{path}')
+        return True
 
     def _can_manage_classes(self):
         """
@@ -4330,6 +4784,18 @@ class SamplerDock(QDockWidget):
 
     def _manage_classes(self):
         """Class editor for administrators and auditors (API or PostgreSQL project)."""
+        if self._in_disciplina():
+            # own list of the Disciplina points: this computer and the package only
+            def salvar_local(classes):
+                self._set_classes(classes, 'disciplina')
+                return True, ''
+            dlg = ClassManagerDialog(
+                self.classes_disciplina, save_fn=salvar_local, parent=self,
+                subtitle='Classes só do Doutorado (pontos). Ficam neste computador e no '
+                         'pacote; não vão para o banco e não mudam as classes do Prodes.')
+            if dlg.exec():
+                self._log(f'Classes do Doutorado atualizadas ({len(self.classes)}).')
+            return
         if not self._can_manage_classes():
             return
         if self._is_api_project():
@@ -4370,7 +4836,32 @@ class SamplerDock(QDockWidget):
         except Exception:
             pass
 
+    def _viewed_image(self):
+        """(tile, 'YYYY-MM-DD') of the topmost BDC image switched on in the map, or None."""
+        try:
+            for node in QgsProject.instance().layerTreeRoot().findLayers():
+                lyr = node.layer()
+                if lyr is None or not node.isVisible() or lyr.customProperty(IMAGES_PROP) is None:
+                    continue
+                tile = str(lyr.customProperty(IMAGES_PROP))
+                d = lyr.customProperty(DATE_PROP)
+                if d:
+                    return tile, str(d)[:10]
+                m = re.search(r'_(\d{4})(\d{2})(\d{2})\.vrt', lyr.name() or '')
+                if m:
+                    return tile, f'{m.group(1)}-{m.group(2)}-{m.group(3)}'
+        except Exception:
+            pass
+        return None
+
+    def _update_viewed_date(self):
+        try:
+            self.ts_panel.set_viewed_image(self._viewed_image())
+        except Exception as e:
+            self._log(f'Aviso: assinatura espectral não atualizada ({e}).')
+
     def _ts_selected_samples(self):
+        self._update_viewed_date()
         out = []
         for lyr in self._sample_layers():
             out += [self._ts_sample_dict(lyr, f) for f in lyr.selectedFeatures() if f.hasGeometry()]
@@ -4551,7 +5042,8 @@ class SamplerDock(QDockWidget):
                 self._enforcing_scale = False
 
     def _api_scale_key(self):
-        return f'SampleDesign/escala_max/{self.biome}/{self.project_type}'
+        # v2: values saved before NF moved to 1:10.000 (1:50.000) are ignored
+        return f'SampleDesign/escala_max_v2/{self.biome}/{self.project_type}'
 
     def _api_max_scale(self):
         """Max scale of an API project: the one set by ADM on this computer, else the default."""

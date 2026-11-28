@@ -13,7 +13,7 @@ import json
 import urllib.request
 from datetime import date, timedelta
 
-from osgeo import gdal
+from osgeo import gdal, ogr, osr
 
 from xml.sax.saxutils import escape
 
@@ -29,6 +29,7 @@ REF_MONTH, REF_DAY = 7, 28  # always the July 28 image of each year
 GROUP_PREFIX = 'Imagens BDC'
 VSIMEM_DIR = '/vsimem/sampledesign_bdc'
 LAYER_PROP = 'sampledesign/bdc_image'  # marks the layers/groups created here
+DATE_PROP = 'sampledesign/data_imagem'   # composite date (YYYY-MM-DD) of each image layer
 
 _TIMEOUT = 30
 
@@ -142,6 +143,140 @@ def build_vrt(tile, year, ref=DEFAULT_REF):
     if err:
         return None, d, f'{err} (fonte: {origem})'
     return path, d, None
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Spectral signature of the composite shown on the map
+# ═══════════════════════════════════════════════════════════════════════
+REFLECTANCE_SCALE = 0.0001   # S2-16D bands are Int16 reflectance x 10000, nodata 0
+
+
+def band_href(tile, iso_date, band):
+    """URL of one band of the composite (BDC naming pattern)."""
+    d = iso_date.replace('-', '')
+    return (f'{DATA_URL}/{tile[:3]}/{tile[3:]}/{d[:4]}/{d[4:6]}/{d[6:8]}/'
+            f'S2-16D_V2_{tile}_{d}_{band}.tif')
+
+
+MAX_SAMPLE_PIXELS = 250000   # larger samples are averaged over a regular subset of their pixels
+
+
+def raster_means(path, band_index, wkts, scale=None, offset=None, srs_wkt=None):
+    """
+    Value of one band of any GDAL raster for each sample (WKT in WGS84/SIRGAS degrees):
+      point            -> the pixel that contains it;
+      square, polygon  -> mean of the pixels whose centre is inside the sample (if none, the
+                          pixel of the centroid, for samples smaller than a pixel).
+    Only the blocks of the samples are read (COGs over HTTP download just those).
+    scale/offset: from the band metadata when not given. srs_wkt: CRS when the file has none.
+    Returns [(value | None, number of pixels)]; None = outside the image or no data.
+    """
+    _configure_gdal()
+    ds = gdal.Open(path)
+    if ds is None:
+        raise RuntimeError('não foi possível abrir a imagem')
+    rb = ds.GetRasterBand(band_index)
+    nodata = rb.GetNoDataValue()
+    scale = scale if scale is not None else (rb.GetScale() or 1.0)
+    offset = offset if offset is not None else (rb.GetOffset() or 0.0)
+    gt = ds.GetGeoTransform()
+    dst = osr.SpatialReference(wkt=ds.GetProjection() or srs_wkt or '')
+    src = osr.SpatialReference()
+    src.ImportFromEPSG(4326)
+    for sr in (src, dst):
+        sr.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    ct = osr.CoordinateTransformation(src, dst)
+    nx, ny = ds.RasterXSize, ds.RasterYSize
+
+    def valid(arr):
+        ok = arr == arr                                  # not NaN
+        if nodata is not None:
+            ok &= arr != nodata
+        return ok
+
+    out = []
+    for wkt in wkts:
+        g = ogr.CreateGeometryFromWkt(wkt)
+        g.Transform(ct)
+        if g.GetGeometryType() in (ogr.wkbPoint, ogr.wkbPoint25D) or g.GetArea() == 0:
+            c = g.Centroid()
+            px, py = int((c.GetX() - gt[0]) / gt[1]), int((c.GetY() - gt[3]) / gt[5])
+            if not (0 <= px < nx and 0 <= py < ny):
+                out.append((None, 0))
+                continue
+            arr = rb.ReadAsArray(px, py, 1, 1)
+            ok = valid(arr)
+            out.append((float(arr[0, 0]) * scale + offset, 1) if ok[0, 0] else (None, 0))
+            continue
+        x0, x1, y0, y1 = g.GetEnvelope()
+        cols = sorted((int((x0 - gt[0]) / gt[1]), int((x1 - gt[0]) / gt[1])))
+        rows = sorted((int((y0 - gt[3]) / gt[5]), int((y1 - gt[3]) / gt[5])))
+        c0, c1 = max(0, cols[0]), min(nx - 1, cols[1])
+        r0, r1 = max(0, rows[0]), min(ny - 1, rows[1])
+        if c1 < c0 or r1 < r0:
+            out.append((None, 0))
+            continue
+        w, h = c1 - c0 + 1, r1 - r0 + 1
+        arr = rb.ReadAsArray(c0, r0, w, h)
+        # pixels whose centre falls inside the sample (GDAL rasterize default rule)
+        mem = gdal.GetDriverByName('MEM').Create('', w, h, 1, gdal.GDT_Byte)
+        mem.SetGeoTransform((gt[0] + c0 * gt[1], gt[1], 0, gt[3] + r0 * gt[5], 0, gt[5]))
+        mem.SetProjection(dst.ExportToWkt())
+        vdrv = ogr.GetDriverByName('MEM') or ogr.GetDriverByName('Memory')
+        lds = vdrv.CreateDataSource('m')
+        lyr = lds.CreateLayer('s', dst, ogr.wkbUnknown)
+        f = ogr.Feature(lyr.GetLayerDefn())
+        f.SetGeometry(g)
+        lyr.CreateFeature(f)
+        gdal.RasterizeLayer(mem, [1], lyr, burn_values=[1])
+        mask = mem.GetRasterBand(1).ReadAsArray() == 1
+        if not mask.any():
+            c = g.Centroid()
+            mask[min(h - 1, max(0, int((c.GetY() - gt[3]) / gt[5]) - r0)),
+                 min(w - 1, max(0, int((c.GetX() - gt[0]) / gt[1]) - c0))] = True
+        vals = arr[mask & valid(arr)]
+        if vals.size > MAX_SAMPLE_PIXELS:
+            vals = vals[::vals.size // MAX_SAMPLE_PIXELS + 1]
+        out.append((float(vals.mean()) * scale + offset, int(vals.size)) if vals.size else (None, 0))
+        f = lyr = lds = mem = None
+    ds = None
+    return out
+
+
+def read_band_values(tile, iso_date, band, wkts):
+    """Reflectance of one band of the BDC composite for each sample (see raster_means)."""
+    return raster_means('/vsicurl/' + band_href(tile, iso_date, band), 1, wkts,
+                        scale=REFLECTANCE_SCALE, offset=0.0)
+
+
+def cube_items(lon, lat, start, end):
+    """
+    Composites of the S2-16D cube over a point in a period, from the STAC:
+    [(iso_date, tile, bbox(lon/lat), {asset: href})], one per date, all of the same tile.
+    """
+    body = json.dumps({
+        'collections': [COLLECTION],
+        'intersects': {'type': 'Point', 'coordinates': [lon, lat]},
+        'datetime': f'{start:%Y-%m-%d}T00:00:00Z/{end:%Y-%m-%d}T23:59:59Z',
+        'limit': 500,
+    }).encode('utf-8')
+    req = urllib.request.Request(STAC_URL, data=body, method='POST', headers={
+        'Content-Type': 'application/json', 'Accept': 'application/geo+json',
+        'User-Agent': 'SampleDesign-QGIS'})
+    with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
+        feats = json.loads(resp.read().decode('utf-8')).get('features') or []
+    out, tile = {}, None
+    for f in feats:
+        props = f.get('properties') or {}
+        t = str(props.get('bdc:tiles') or props.get('bdc:tile') or '').strip("[]' ")
+        d = str(props.get('start_datetime') or props.get('datetime') or '')[:10]
+        if not d:
+            continue
+        tile = tile or t
+        if t != tile or d in out:
+            continue
+        out[d] = (d, t, f.get('bbox'), {k: v.get('href') for k, v in (f.get('assets') or {}).items()})
+    return [out[d] for d in sorted(out)]
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -286,6 +421,7 @@ def load_tile_composites(tile, picks, log=None, month=7):
             sub.setName(f'{year} (indisponível)')
             continue
         lyr.setCustomProperty(LAYER_PROP, tile)
+        lyr.setCustomProperty(DATE_PROP, d)
         project.addMapLayer(lyr, False)
         sub.addLayer(lyr)
         sub.setName(f'{year} ({d[8:10]}/{d[5:7]}, {comp["cloud"]:.0f}% nuvem)')
@@ -339,6 +475,7 @@ def _load_year(project, sub, tile, year, log, ref=DEFAULT_REF):
         sub.setName(f'{year} (indisponível)')
         return
     lyr.setCustomProperty(LAYER_PROP, tile)
+    lyr.setCustomProperty(DATE_PROP, d)
     project.addMapLayer(lyr, False)
     sub.addLayer(lyr)
     dia = f'{d[8:10]}/{d[5:7]}/{d[0:4]}'
