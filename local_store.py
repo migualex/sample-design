@@ -144,12 +144,15 @@ def py_value(v):
 # ═══════════════════════════════════════════════════════════════════════
 # Suggested paths and registry of packages in progress (paths only)
 # ═══════════════════════════════════════════════════════════════════════
-def suggested_filename(username, tile, fase, prodes=False):
+def suggested_filename(username, tile, fase, prodes=False, nome=None):
     """Default package name (user and phase are stored inside): workspace_doutorado_<tile>
-    for the doutorado mode, workspace_prodes_<tile> for PRODES projects, otherwise
-    workspace_<tile>. The two names never collide, so one never replaces the other."""
+    for the doutorado mode, workspace_<nome>_<tile> when the project names its packages,
+    workspace_prodes_<tile> for PRODES projects, otherwise workspace_<tile>. The names never
+    collide, so one never replaces the other."""
     if fase == 'disciplina':
         return f'workspace_doutorado_{_slug(tile)}.gpkg'
+    if nome:
+        return f'workspace_{nome}_{_slug(tile)}.gpkg'
     if prodes:
         return f'workspace_prodes_{_slug(tile)}.gpkg'
     return f'workspace_{_slug(tile)}.gpkg'

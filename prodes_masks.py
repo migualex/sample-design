@@ -24,7 +24,8 @@ WFS_URL = 'https://terrabrasilis.dpi.inpe.br/geoserver/ows'
 MASK_PROP = 'sampledesign/mascara'   # marks the mask layer in the project
 # bump when the processing or the layers change, so packages download the mask again
 # (2: invalid TerraBrasilis polygons repaired before clipping; 3: NF reference layers)
-MASK_VERSION = 5   # 4: NF increments and residue; 5: general hydrography and forest counter-mask
+MASK_VERSION = 7   # 4: NF increments and residue; 5: general hydrography and forest counter-mask;
+                   # 6: Pantanal; 7: Pantanal counter-mask of the tile
 _TIMEOUT = 180
 
 # names shown in the legend for each origem
@@ -35,9 +36,14 @@ ORIGEM_NOMES = {
     'residuo_nf': 'Resíduo anual na supressão da vegetação nativa não florestal',
     'hidrografia': 'Hidrografia',
     'contramascara_floresta': 'Contramáscara das áreas florestais',
+    'hidrografia_ptn': 'Hidrografia (PRODES Pantanal)',
+    'supressao_ptn': 'Desmatamento acumulado até 2000 (PRODES Pantanal)',
+    'incremento_ptn': 'Incrementos de desmatamento (PRODES Pantanal)',
+    'residuo_ptn': 'Resíduo de desmatamento (PRODES Pantanal)',
+    'contramascara_tile': 'Contramáscara do tile (fora do desmatamento PRODES)',
 }
 # origens drawn as a translucent fill (no outline) instead of an outline
-FILLED = {'contramascara_floresta'}
+FILLED = {'contramascara_floresta', 'contramascara_tile'}
 
 
 def _fetch_wfs(typename, bbox):
@@ -70,11 +76,13 @@ def _fetch_api(client, collection, bbox):
 _fetch_layer = _fetch_wfs
 
 
-def fetch_tile_mask(tile_geom, year, layers, log=None, client=None):
+def fetch_tile_mask(tile_geom, year, layers, log=None, client=None, counter=None):
     """
     Reference features of the tile: list of (origem, ano, classe, QgsGeometry), clipped to
     the tile. layers = [(source, origem, filter_by_year)]; source 'workspace:layer' is read
     from the TerraBrasilis WFS, any other name from the API collection of that name.
+    counter = origens of interest: the rest of the tile becomes one 'contramascara_tile'
+    feature (filled), so only those areas stay visible.
     """
     log = log or (lambda m: None)
     bb = tile_geom.boundingBox()
@@ -118,6 +126,14 @@ def fetch_tile_mask(tile_geom, year, layers, log=None, client=None):
             out.append((origem, ano, str(p.get('class_name') or p.get('main_class') or ''), g))
             n += 1
         log(f'Máscara: {n} polígono(s) de {nome}.')
+    if counter:
+        keep = [g for o, _a, _c, g in out if o in counter]
+        rest = tile_geom.difference(QgsGeometry.unaryUnion(keep)) if keep else QgsGeometry(tile_geom)
+        if QgsWkbTypes.flatType(rest.wkbType()) == Qgis.WkbType.GeometryCollection:
+            rest.convertGeometryCollectionToSubclass(Qgis.GeometryType.Polygon)
+        if not rest.isEmpty() and rest.area() > 0:
+            out.insert(0, ('contramascara_tile', None, '', rest))
+        log('Máscara: contramáscara do tile pronta (fora do desmatamento PRODES).')
     return out
 
 
@@ -158,15 +174,18 @@ def _fill_symbol(color):
     return QgsFillSymbol.createSimple({'style': 'solid', 'color': color, 'outline_style': 'no'})
 
 
-def style_mask(layer, colors):
+def style_mask(layer, colors, hollow=False):
     """
     Every mask: black fill (alpha 155) with one outline colour per origem (e.g. suppression
-    yellow, hydrography blue); origens in FILLED (forest counter-mask) are fill only, no
-    outline, drawn below the others.
+    yellow, hydrography blue); origens in FILLED (counter-masks) are fill only, no outline,
+    drawn below the others. hollow: only the counter-masks are drawn (they already cover what
+    is not to be looked at); the other layers stay in the package but have no symbol.
     """
     cats = []
     for origem, color in colors.items():
         filled = origem in FILLED
+        if hollow and not filled:
+            continue
         sym = _fill_symbol(color) if filled else _outline_symbol(color)
         sym.symbolLayer(0).setRenderingPass(0 if filled else 1)
         cats.append(QgsRendererCategory(origem, sym, ORIGEM_NOMES.get(origem, origem)))
