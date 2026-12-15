@@ -2110,7 +2110,7 @@ class SamplerDock(QDockWidget):
 
     def _vs_load_month_images(self, tile, cfg):
         """
-        PRODES protocol: composites of the month in each image year, all in the same
+        Prodes protocol: composites of the month in each image year, all in the same
         16-day slot (close dates) with the lowest total cloud cover. The most recent
         composite becomes the reference date (series and data_ref).
         """

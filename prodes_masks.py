@@ -36,11 +36,11 @@ ORIGEM_NOMES = {
     'residuo_nf': 'Resíduo anual na supressão da vegetação nativa não florestal',
     'hidrografia': 'Hidrografia',
     'contramascara_floresta': 'Contramáscara das áreas florestais',
-    'hidrografia_ptn': 'Hidrografia (PRODES Pantanal)',
-    'supressao_ptn': 'Desmatamento acumulado até 2000 (PRODES Pantanal)',
-    'incremento_ptn': 'Incrementos de desmatamento (PRODES Pantanal)',
-    'residuo_ptn': 'Resíduo de desmatamento (PRODES Pantanal)',
-    'contramascara_tile': 'Contramáscara do tile (fora do desmatamento PRODES)',
+    'hidrografia_ptn': 'Hidrografia (Prodes Pantanal)',
+    'supressao_ptn': 'Desmatamento acumulado até 2000 (Prodes Pantanal)',
+    'incremento_ptn': 'Incrementos de desmatamento (Prodes Pantanal)',
+    'residuo_ptn': 'Resíduo de desmatamento (Prodes Pantanal)',
+    'contramascara_tile': 'Contramáscara do tile (fora do desmatamento Prodes)',
 }
 # origens drawn as a translucent fill (no outline) instead of an outline
 FILLED = {'contramascara_floresta', 'contramascara_tile'}
@@ -133,7 +133,7 @@ def fetch_tile_mask(tile_geom, year, layers, log=None, client=None, counter=None
             rest.convertGeometryCollectionToSubclass(Qgis.GeometryType.Polygon)
         if not rest.isEmpty() and rest.area() > 0:
             out.insert(0, ('contramascara_tile', None, '', rest))
-        log('Máscara: contramáscara do tile pronta (fora do desmatamento PRODES).')
+        log('Máscara: contramáscara do tile pronta (fora do desmatamento Prodes).')
     return out
 
 

@@ -206,16 +206,16 @@ class DesignDialog(QDialog):
         self.combo_field.activated.connect(lambda _=0: self._read_map())
         form.addRow('Campo da classe', self.combo_field)
         self.edit_mask, row = self._file_row(self._choose_mask, clear=True)
-        self.edit_mask.setToolTip('Só na validação do PRODES, na estratificação: a área fora da máscara não entra '
+        self.edit_mask.setToolTip('Só na validação do Prodes, na estratificação: a área fora da máscara não entra '
                                   'em Deforestation nem em Other Classes. Polígonos: vale a área dentro deles. '
                                   'Raster (contra-máscara): vale onde o valor é diferente de 0.')
         self.edit_mask.setPlaceholderText('opcional: estratifica só dentro desta área')
         self._mask_label, self._mask_row = QLabel('Contra-máscara'), row
         form.addRow(self._mask_label, row)
         self.edit_prodes, row = self._file_row(self._choose_prodes, clear=True)
-        self.edit_prodes.setPlaceholderText('opcional: calcula a % de PRODES em cada polígono sorteado')
+        self.edit_prodes.setPlaceholderText('opcional: calcula a % de Prodes em cada polígono sorteado')
         if mode == 'amostra':
-            form.addRow('PRODES de referência', row)
+            form.addRow('Prodes de referência', row)
 
         self.combo_type.currentIndexChanged.connect(self._type_changed)
         self._show_mask()
@@ -365,7 +365,7 @@ class DesignDialog(QDialog):
                 self._read_map()
 
     def _choose_prodes(self, clear=False):
-        p = '' if clear else QFileDialog.getOpenFileName(self, 'Polígonos do PRODES', self._folder(),
+        p = '' if clear else QFileDialog.getOpenFileName(self, 'Polígonos do Prodes', self._folder(),
                                                          'Polígonos (*.gpkg *.shp)')[0]
         if clear or p:
             self.edit_prodes.setText(p)
@@ -402,7 +402,7 @@ class DesignDialog(QDialog):
 
     # ------------------------------------------------------------------ classes
     def mask(self):
-        """The mask only enters the stratification of the PRODES validation, never the full map."""
+        """The mask only enters the stratification of the Prodes validation, never the full map."""
         return (self.edit_mask.text() or None) if self.vtype() == olo.DESMAT else None
 
     def _show_mask(self):
@@ -413,7 +413,7 @@ class DesignDialog(QDialog):
         self._load_defaults()
         self._show_mask()
         if self.map is not None and self.edit_mask.text():
-            self._read_map()          # the mask applies (PRODES) or not (full map): other areas
+            self._read_map()          # the mask applies (Prodes) or not (full map): other areas
         elif self.map is not None:
             self._fill_classes()
 
@@ -1649,7 +1649,7 @@ class ValidationPanel(QWidget):
         self.btn_continue.setVisible(not aberto and pode)
         self.btn_continue.setToolTip(last)
         if aberto:
-            tipo = 'todas as classes do mapa' if self.meta.get('tipo') == olo.FULLMAP else 'desmatamento PRODES'
+            tipo = 'todas as classes do mapa' if self.meta.get('tipo') == olo.FULLMAP else 'desmatamento Prodes'
             salvo = 'Cada rótulo é salvo na hora.' if self.db is None else \
                 'Cada rótulo é salvo na hora no banco de dados.' if self.editable else self._access
             self.lbl_file.setText(f'{os.path.basename(self.path)}\nValidação: {tipo}. {salvo}')

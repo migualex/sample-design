@@ -1,12 +1,14 @@
-# Sample Design
+<p align="center">
+  <img src="assets/wand.svg" alt="Sample Design" width="120"/>
+</p>
+
+<h1 align="center">Sample Design</h1>
 
 <p align="center">
   <img src="https://img.shields.io/badge/versão-0.85-F5A800" />
   <img src="https://img.shields.io/badge/QGIS-3.40%20a%204.x-589632?logo=qgis&logoColor=white" />
   <img src="https://img.shields.io/badge/licença-GPLv3-5A7080" />
 </p>
-
-<img src="assets/wand.svg" align="right" alt="Sample Design" width="120"/>
 
 O Sample Design é um complemento (*plugin*) do QGIS desenvolvido no âmbito do Programa BiomasBR, do Instituto Nacional de Pesquisas Espaciais (INPE), para a coleta interativa de amostras destinadas ao treinamento de modelos de inteligência artificial aplicados à classificação de imagens Sentinel-2 com o pacote [sits](https://e-sensing.github.io/sitsbook/).
 
@@ -16,7 +18,7 @@ As funcionalidades incluem integração ao PostgreSQL/PostGIS, autenticação de
 
 - **Coleta de amostras:** desenho de pontos, quadrados de tamanho pré-definido (10 × 10 pixels) e polígonos, com escala máxima de mapeamento definida por projeto.
 - **Distribuição de tarefas:** seleção de tiles e células da grade BDC, com bloqueio por analista e acompanhamento do andamento.
-- **Imagens de referência:** carregamento automático de composições Sentinel-2 do Brazil Data Cube (BDC) e de máscaras do PRODES recortadas ao tile da tarefa.
+- **Imagens de referência:** carregamento automático de composições Sentinel-2 do Brazil Data Cube (BDC) e de máscaras do Prodes recortadas ao tile da tarefa.
 - **Classes do projeto:** edição restrita a administradores e auditores, com atualização automática da lista para todos os usuários.
 - **Auditoria:** revisão das amostras coletadas, com registro do rótulo atribuído pelo auditor.
 - **Validação:** geração de pontos de validação e estimativa de acurácia e de áreas ajustadas pelo método de Olofsson *et al.* (2014), com leitura opcional das classes de um modelo do sits salvo em formato `.rds`.
@@ -25,13 +27,36 @@ As funcionalidades incluem integração ao PostgreSQL/PostGIS, autenticação de
 ## Requisitos
 
 - QGIS 3.40 ou versão posterior, incluindo a série 4.x.
-- Biblioteca `psycopg2`, necessária para a conexão com o banco de dados na rede interna.
+- Biblioteca `psycopg2`, necessária para a conexão com o banco de dados na rede interna (instruções abaixo).
 
 ## Instalação
 
 1. Obtenha o arquivo `.zip` do complemento.
 2. No QGIS, acesse **Complementos → Gerenciar e Instalar Complementos → Instalar a partir do ZIP**.
 3. Selecione o arquivo e clique em **Instalar complemento**.
+
+### Instalação do psycopg2
+
+O `psycopg2` deve ser instalado no Python do próprio QGIS.
+
+**Windows**
+
+1. No menu Iniciar, abra o **OSGeo4W Shell** da versão do QGIS em uso.
+2. Execute:
+   ```
+   python -m pip install --user psycopg2-binary
+   ```
+3. Reinicie o QGIS.
+
+**Linux (Ubuntu/Debian)**
+
+1. No terminal, execute:
+   ```
+   sudo apt install python3-psycopg2
+   ```
+2. Reinicie o QGIS.
+
+**Verificação:** no QGIS, abra **Complementos → Terminal Python** e digite `import psycopg2`. A ausência de mensagem de erro indica que a instalação foi concluída.
 
 ## Configuração
 

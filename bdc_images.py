@@ -279,7 +279,7 @@ def cube_items(lon, lat, start, end):
 
 
 # ═══════════════════════════════════════════════════════════════════════
-# Least-cloud composites of a month (PRODES protocol)
+# Least-cloud composites of a month (Prodes protocol)
 # ═══════════════════════════════════════════════════════════════════════
 def month_composites(tile, year, month=7):
     """
