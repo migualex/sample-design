@@ -206,7 +206,7 @@ API_PROJECTS = {
         'max_scale': 10000, 'imagens': 'fixas',
         'pacote': 'vs_pantanal',   # package file: workspace_vs_pantanal_<tile>.gpkg
         # the samples are copied to biomas_amostras.veg_sec.vs_ptn_2024 (criar_banco_vs.py)
-        # visual reference only (outlines): PRODES Pantanal layers read from the TerraBrasilis WFS
+        # visual reference only (outlines): Prodes Pantanal layers read from the TerraBrasilis WFS
         'mascara': {'ano': 2024, 'camadas': [
             ('prodes-pantanal-nb:hydrography', 'hidrografia_ptn', False),
             ('prodes-pantanal-nb:accumulated_deforestation_2000', 'supressao_ptn', False),
@@ -215,7 +215,7 @@ API_PROJECTS = {
         ], 'cores': {'hidrografia_ptn': '#0070FF', 'supressao_ptn': '#FFFF00',
                      'incremento_ptn': '#FF3030', 'residuo_ptn': '#FF00FF',
                      'contramascara_tile': '0,0,0,155'},
-            # secondary vegetation is looked for inside the PRODES deforestation only: the rest
+            # secondary vegetation is looked for inside the Prodes deforestation only: the rest
             # of the tile is covered (black, alpha 155); the layers themselves are not drawn
             'contramascara': ('supressao_ptn', 'incremento_ptn', 'residuo_ptn')},
     },
@@ -227,7 +227,7 @@ API_PROJECTS = {
         # The points stay only in the package (never sent to the API) and are exported
         # as GeoPackage; the polygons/squares ("Coleta Prodes") go to the API as usual.
         'disciplina': {'usuarios': ('manoel.ribeiro',)},
-        # PRODES 2026: images of July 2026, 2025 and 2024 (lowest cloud cover)
+        # Prodes 2026: images of July 2026, 2025 and 2024 (lowest cloud cover)
         'ano_prodes': 2026, 'imagens': 'mes_menor_nuvem', 'anos_imagens': (2026, 2025, 2024),
         'mes_imagens': 7,
         # visual reference only (outlines): TerraBrasilis non-forest layers, loaded into the

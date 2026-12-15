@@ -4,7 +4,7 @@
 # Map validation by the method of Olofsson et al. (2013, 2014): sampling design, stratified
 # random selection and area-weighted accuracy. No Qt here: everything may run in a worker.
 #
-# Same methodology and formulas of the PRODES Amazônia scripts (BiomasBR/prodes-amazonia,
+# Same methodology and formulas of the Prodes Amazônia scripts (BiomasBR/prodes-amazonia,
 # 07_validation_samples_stratification.R and 08_validation_accuracy_measurement.R), which use
 # sits_sampling_design(), sits_stratified_sampling() and sits_accuracy() of the R package sits.
 
@@ -21,7 +21,7 @@ from . import workers
 
 FULLMAP, DESMAT = 'fullmap', 'desmat'
 TYPE_NAMES = {FULLMAP: 'Mapa completo (fullmap): todas as classes do mapa',
-              DESMAT: 'Desmatamento PRODES (desmat): Deforestation e Other Classes'}
+              DESMAT: 'Desmatamento Prodes (desmat): Deforestation e Other Classes'}
 
 DEFORESTATION, OTHER = 'Deforestation', 'Other Classes'
 DESMAT_CLASSES = [DEFORESTATION, OTHER]
@@ -82,7 +82,7 @@ def pick_fields(names):
 
 def default_group(name):
     """Group of a map class in the "desmat" validation: recent clear cuts are deforestation, old
-    ones (already in the PRODES mask) and everything else are Other Classes."""
+    ones (already in the Prodes mask) and everything else are Other Classes."""
     n = (name or '').lower().replace(' ', '_')
     if n.startswith('deforestation') or n.startswith('desmatamento'):
         return DEFORESTATION
@@ -289,7 +289,7 @@ def open_map(paths, field, tmp_dir, mask=None, progress=None):
     """
     Opens the map: polygons are converted to raster, then the area of each class is measured.
     mask: optional file that limits the validation (polygons: only inside them; raster: only
-    where it has a value other than 0, as in the PRODES "contra-máscara").
+    where it has a value other than 0, as in the Prodes "contra-máscara").
     """
     gdal.UseExceptions()
     say = progress or (lambda m: None)
@@ -533,7 +533,7 @@ def write_meta(path, meta, layer=None):
 
 def write_polygons(path, points, sources, prodes=None):
     """
-    Polygons of the map that contain the points, with the class of the point and, if a PRODES
+    Polygons of the map that contain the points, with the class of the point and, if a Prodes
     file is given, the percentage of each polygon covered by it (field "prodes").
     """
     gdal.UseExceptions()
@@ -594,7 +594,7 @@ def write_polygons(path, points, sources, prodes=None):
 
 
 def _cover(g, pl, to_map, to_prodes):
-    """% of the polygon g inside the PRODES polygons."""
+    """% of the polygon g inside the Prodes polygons."""
     box = g.Clone()
     box.Transform(to_prodes)
     pl.SetSpatialFilter(box)

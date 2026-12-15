@@ -17,7 +17,7 @@
 #   tile      (Polygon, EPSG:4674)  outline of the task tile
 #   amostras  (Polygon, EPSG:4674)  collected samples (squares/polygons) with sync control
 #   pontos    (Point, EPSG:4674)    point samples (only projects that collect points)
-#   mascara   (MultiPolygon)        PRODES mask of the tile (only projects with a mask)
+#   mascara   (MultiPolygon)        Prodes mask of the tile (only projects with a mask)
 #   sessao    (table)               key/value: user, phase, tile, status...
 #   envios    (table)               log of every upload to the API
 #   exclusoes (table)               uploaded samples deleted locally
@@ -147,7 +147,7 @@ def py_value(v):
 def suggested_filename(username, tile, fase, prodes=False, nome=None):
     """Default package name (user and phase are stored inside): workspace_doutorado_<tile>
     for the doutorado mode, workspace_<nome>_<tile> when the project names its packages,
-    workspace_prodes_<tile> for PRODES projects, otherwise workspace_<tile>. The names never
+    workspace_prodes_<tile> for Prodes projects, otherwise workspace_<tile>. The names never
     collide, so one never replaces the other."""
     if fase == 'disciplina':
         return f'workspace_doutorado_{_slug(tile)}.gpkg'
