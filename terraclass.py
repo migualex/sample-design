@@ -111,7 +111,7 @@ def download_tile(year, tile_wkt_4674, out_path, log=None):
          ('coverageId', COVERAGE.format(year=year)), ('format', 'image/tiff'),
          ('subset', f'X({x0:.2f},{x1:.2f})'), ('subset', f'Y({y0:.2f},{y1:.2f})'),
          ('scaleFactor', SCALE)]
-    log(f'TerraClass {year}: baixando o recorte do tile...')
+    log(f'TerraClass {year}: baixando o recorte do tile')
     req = urllib.request.Request(f'{WCS_URL}?{urllib.parse.urlencode(q)}',
                                  headers={'User-Agent': 'SampleDesign-QGIS'})
     with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:

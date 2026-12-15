@@ -18,10 +18,12 @@ from qgis.PyQt.QtCore import QEvent, QObject, Qt
 from qgis.PyQt.QtGui import QColor
 from qgis.PyQt.QtWidgets import (
     QAbstractItemView, QAbstractSpinBox, QApplication, QComboBox,
-    QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QPlainTextEdit, QPushButton, QSizePolicy, QTextEdit, QVBoxLayout, QWidget,
 )
 from qgis.core import Qgis, QgsLayerTreeGroup
+
+from . import bdc_auth
 # QAction lives in QtWidgets on Qt5 and in QtGui on Qt6 (QGIS 4)
 try:
     from qgis.PyQt.QtGui import QAction
@@ -49,7 +51,12 @@ class ConnectNav(QObject):
         self._status = None
         self.on_f9 = None            # set by the dock: switches to the "Connect" tab
         self.panel = self._build_panel()
-        QApplication.instance().installEventFilter(self)
+        # Only the widget with the focus (and the main window) is watched, and only while the
+        # navigation is on. A filter on the whole application would run Python code for every
+        # event of QGIS (each repaint, mouse move...), which slows everything down while worker
+        # threads are busy.
+        self._watched = []
+        QApplication.instance().focusChanged.connect(self._watch_focus)
         try:
             iface.layerTreeView().contextMenuAboutToShow.connect(self._add_context_menu)
         except Exception:
@@ -106,8 +113,27 @@ class ConnectNav(QObject):
         dica.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         dica.setStyleSheet('color:#8A93A2; font-size:7.5pt;')
         lay.addWidget(dica)
+        self.btn_token = QPushButton('Token BIG/BDC')
+        self.btn_token.setToolTip('Token de acesso às imagens e séries do Brazil Data Cube. O plugin já vem '
+                                  'com um; informe o seu se preferir ou se o padrão expirar.')
+        if self._btn_style:
+            self.btn_token.setStyleSheet(self._btn_style)
+        self.btn_token.clicked.connect(self._ask_token)
+        lay.addWidget(self.btn_token)
         self._paint_current()
         return box
+
+    def _ask_token(self):
+        txt, ok = QInputDialog.getText(
+            self.panel, 'Token BIG/BDC',
+            'Token de acesso da plataforma BIG/BDC (data.inpe.br).\n'
+            'Deixe vazio para usar o token padrão do plugin.',
+            QLineEdit.EchoMode.Password, bdc_auth.user_token())
+        if ok:
+            bdc_auth.set_user_token(txt)
+            self.iface.messageBar().pushMessage(
+                'Sample Design', 'Token BIG/BDC salvo neste computador.' if txt.strip()
+                else 'Usando o token padrão do plugin.', level=Qgis.Success, duration=3)
 
     def _status_label(self):
         if self._status is None:
@@ -123,6 +149,7 @@ class ConnectNav(QObject):
         """Turns navigation (keys, context menu, status label) on/off."""
         self._enabled = bool(enabled)
         self.panel.setEnabled(self._enabled)
+        self._watch_focus(None, QApplication.focusWidget())
         if not self._enabled:
             self.clear()
         self._paint_current()
@@ -297,6 +324,18 @@ class ConnectNav(QObject):
             menu.addAction(r)
 
     # --------------------------------------------------------- keyboard
+    def _watch_focus(self, _old=None, new=None):
+        for w in self._watched:
+            if not sip.isdeleted(w):
+                w.removeEventFilter(self)
+        self._watched = []
+        if not self._enabled:
+            return
+        for w in (self.iface.mainWindow(), new):
+            if w is not None and not sip.isdeleted(w) and w not in self._watched:
+                w.installEventFilter(self)
+                self._watched.append(w)
+
     def _keys_allowed(self):
         if not self._enabled or QApplication.activeModalWidget() is not None:
             return False
@@ -305,6 +344,8 @@ class ConnectNav(QObject):
         return not isinstance(QApplication.focusWidget(), _TEXT_WIDGETS)
 
     def eventFilter(self, obj, event):
+        # a key not used by the focused widget goes up to the main window, also watched: it is
+        # handled only once, by the first one
         if event.type() != QEvent.Type.KeyPress:
             return False
         key = event.key()
@@ -327,7 +368,9 @@ class ConnectNav(QObject):
     # ------------------------------------------------------------ teardown
     def unload(self):
         try:
-            QApplication.instance().removeEventFilter(self)
+            QApplication.instance().focusChanged.disconnect(self._watch_focus)
+            self._enabled = False
+            self._watch_focus()
         except Exception:
             pass
         try:

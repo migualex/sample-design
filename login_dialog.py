@@ -82,11 +82,12 @@ def _pill(color, txt='#FFFFFF'):
 
 class LoginDialog(QDialog):
 
-    def __init__(self, db: DBManager, parent=None, api_only=False, vs_api=None):
+    def __init__(self, db: DBManager, parent=None, api_only=False, vs_api=None, subtitle='Coleta de Amostras'):
         super().__init__(parent)
         self.db           = db
         self.api_only     = api_only  # PostgreSQL unreachable → Pantanal VS (API) only
         self.vs_api       = vs_api
+        self._subtitle    = subtitle
         self.user_info    = None
         self.biome        = None
         self.project_type = None
@@ -127,7 +128,7 @@ class LoginDialog(QDialog):
         col.setSpacing(1)
         t1 = QLabel('Sample Design')
         t1.setStyleSheet(f'font-size: 15pt; font-weight: 700; color: {C_TEXT}; letter-spacing: -0.4px;')
-        t2 = QLabel('Coleta de Amostras')
+        t2 = QLabel(self._subtitle)
         t2.setStyleSheet(f'font-size: 8.5pt; color: {C_MUTED};')
         col.addWidget(t1)
         col.addWidget(t2)
@@ -329,7 +330,7 @@ class LoginDialog(QDialog):
         if not user or not pwd:
             self.lbl_err.setText('Preencha usuário e senha.')
             return
-        self.lbl_err.setText('Verificando...')
+        self.lbl_err.setText('Verificando')
         ok, result = self.db.authenticate(user, pwd)
         if not ok:
             self.lbl_err.setText(f'✗  {result}')
@@ -399,7 +400,7 @@ class LoginDialog(QDialog):
             self.lbl_reg_err.setText('As senhas não coincidem.')
             return
 
-        self.lbl_reg_err.setText('Criando...')
+        self.lbl_reg_err.setText('Criando')
         ok, msg = self.db.register_user(user, nome, pwd, bioma)
         if not ok:
             self.lbl_reg_err.setText(f'✗  {msg}')

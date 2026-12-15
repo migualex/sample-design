@@ -50,19 +50,26 @@ class SampleDesign:
                 self.dock.radio_polygon.toggled.connect(lambda: self.tool.set_mode(self.dock.get_draw_mode()))
                 self.dock.radio_point.toggled.connect(lambda: self.tool.set_mode(self.dock.get_draw_mode()))
 
-            self.prev_tool = self.canvas.mapTool()
-            self.canvas.setMapTool(self.tool)
+            if self.canvas.mapTool() is not self.tool:
+                self.prev_tool = self.canvas.mapTool()
+            if self.dock.uses_sampler_tool():
+                self.canvas.setMapTool(self.tool)
             self.dock.show()
         else:
-            if self.prev_tool:
-                self.canvas.setMapTool(self.prev_tool)
+            self._restore_tool()
             if self.dock:
                 self.dock.hide()
 
+    def _restore_tool(self):
+        """The map goes back to the tool used before the plugin (pan when there was none)."""
+        if self.prev_tool is not None and self.prev_tool is not self.tool:
+            self.canvas.setMapTool(self.prev_tool)
+        elif self.canvas.mapTool() is self.tool:
+            self.iface.actionPan().trigger()
+
     def deactivate_tool(self):
         self.action.setChecked(False)
-        if self.prev_tool:
-            self.canvas.setMapTool(self.prev_tool)
+        self._restore_tool()
 
     def unload(self):
         self.iface.removePluginMenu('&Sample Design', self.action)
