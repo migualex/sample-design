@@ -17,6 +17,7 @@ import urllib.request
 from qgis.core import (Qgis, QgsWkbTypes, QgsFeature, QgsFillSymbol, QgsGeometry,
                        QgsProject, QgsCategorizedSymbolRenderer, QgsRendererCategory)
 
+from . import workers
 from .api_local import geojson_to_wkt
 
 WFS_URL = 'https://terrabrasilis.dpi.inpe.br/geoserver/ows'
@@ -82,11 +83,11 @@ def fetch_tile_mask(tile_geom, year, layers, log=None, client=None):
     for source, origem, by_year in layers:
         nome = ORIGEM_NOMES.get(origem, origem)
         if ':' in source:
-            log(f'Máscara: baixando {nome} do TerraBrasilis...')
-            feats = _fetch_wfs(source, bbox)
+            log(f'Máscara: baixando {nome} do TerraBrasilis')
+            feats = workers.call_wait(_fetch_wfs, source, bbox)
         else:
-            log(f'Máscara: baixando {nome} da API...')
-            feats = _fetch_api(client, source, bbox)
+            log(f'Máscara: baixando {nome} da API')
+            feats = workers.call_wait(_fetch_api, client, source, bbox)
         n = 0
         for f in feats:
             p = f.get('properties') or {}

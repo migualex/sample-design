@@ -10,14 +10,21 @@
 # submitted, on logout and when the plugin is unloaded.
 
 import json
+import math
+import time
+import urllib.error
 import urllib.request
 from datetime import date, timedelta
 
+import numpy as np
 from osgeo import gdal, ogr, osr
 
 from xml.sax.saxutils import escape
 
 from qgis.core import QgsContrastEnhancement, QgsProject, QgsRasterLayer, QgsLayerTreeGroup
+
+from . import workers
+from .bdc_auth import configure_gdal as _configure_gdal, explain, request as bdc_request, vsicurl
 
 STAC_URL = 'https://data.inpe.br/bdc/stac/v1/search'
 DATA_URL = 'https://data.inpe.br/bdc/data/s2-16d/v2'
@@ -38,21 +45,6 @@ _TIMEOUT = 30
 # The VRT is written as 8-bit RGB with this stretch, so QGIS shows it as is (no auto-stretch)
 # and every year and tile look alike.
 STRETCH = {'B11': (1198, 4630), 'B08': (-1477, 5830), 'B04': (121, 1738)}
-
-
-def _configure_gdal():
-    """Faster remote reads, scoped to the BDC files only."""
-    setp = getattr(gdal, 'SetPathSpecificOption', None)     # GDAL >= 3.6
-    if setp is None:
-        return
-    prefix = '/vsicurl/https://data.inpe.br/'
-    for k, v in (('GDAL_DISABLE_READDIR_ON_OPEN', 'EMPTY_DIR'),
-                 ('GDAL_HTTP_MULTIRANGE', 'YES'),
-                 ('GDAL_HTTP_MERGE_CONSECUTIVE_RANGES', 'YES')):
-        try:
-            setp(prefix, k, v)
-        except Exception:
-            pass
 
 
 def _unlink(path):
@@ -98,9 +90,8 @@ def _stac_item(tile, year, ref=DEFAULT_REF):
         'query': {'bdc:tile': {'eq': tile}},
         'limit': 5,
     }).encode('utf-8')
-    req = urllib.request.Request(STAC_URL, data=body, method='POST', headers={
-        'Content-Type': 'application/json', 'Accept': 'application/geo+json',
-        'User-Agent': 'SampleDesign-QGIS'})
+    req = bdc_request(STAC_URL, data=body, method='POST', headers={
+        'Content-Type': 'application/json', 'Accept': 'application/geo+json'})
     with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
         feats = json.loads(resp.read().decode('utf-8')).get('features') or []
     for f in feats:
@@ -158,14 +149,14 @@ def band_href(tile, iso_date, band):
             f'S2-16D_V2_{tile}_{d}_{band}.tif')
 
 
-MAX_SAMPLE_PIXELS = 250000   # larger samples are averaged over a regular subset of their pixels
+MAX_WINDOW_PIXELS = 1000000   # larger samples are read at a reduced resolution (memory)
 
 
-def raster_means(path, band_index, wkts, scale=None, offset=None, srs_wkt=None):
+def raster_medians(path, band_index, wkts, scale=None, offset=None, srs_wkt=None):
     """
     Value of one band of any GDAL raster for each sample (WKT in WGS84/SIRGAS degrees):
       point            -> the pixel that contains it;
-      square, polygon  -> mean of the pixels whose centre is inside the sample (if none, the
+      square, polygon  -> median of the pixels whose centre is inside the sample (if none, the
                           pixel of the centroid, for samples smaller than a pixel).
     Only the blocks of the samples are read (COGs over HTTP download just those).
     scale/offset: from the band metadata when not given. srs_wkt: CRS when the file has none.
@@ -196,6 +187,7 @@ def raster_means(path, band_index, wkts, scale=None, offset=None, srs_wkt=None):
 
     out = []
     for wkt in wkts:
+        workers.check()
         g = ogr.CreateGeometryFromWkt(wkt)
         g.Transform(ct)
         if g.GetGeometryType() in (ogr.wkbPoint, ogr.wkbPoint25D) or g.GetArea() == 0:
@@ -217,10 +209,12 @@ def raster_means(path, band_index, wkts, scale=None, offset=None, srs_wkt=None):
             out.append((None, 0))
             continue
         w, h = c1 - c0 + 1, r1 - r0 + 1
-        arr = rb.ReadAsArray(c0, r0, w, h)
+        red = max(1, math.ceil(math.sqrt(w * h / MAX_WINDOW_PIXELS)))
+        bw, bh = max(1, w // red), max(1, h // red)        # 1 = full resolution
+        arr = rb.ReadAsArray(c0, r0, w, h, buf_xsize=bw, buf_ysize=bh)
         # pixels whose centre falls inside the sample (GDAL rasterize default rule)
-        mem = gdal.GetDriverByName('MEM').Create('', w, h, 1, gdal.GDT_Byte)
-        mem.SetGeoTransform((gt[0] + c0 * gt[1], gt[1], 0, gt[3] + r0 * gt[5], 0, gt[5]))
+        mem = gdal.GetDriverByName('MEM').Create('', bw, bh, 1, gdal.GDT_Byte)
+        mem.SetGeoTransform((gt[0] + c0 * gt[1], gt[1] * w / bw, 0, gt[3] + r0 * gt[5], 0, gt[5] * h / bh))
         mem.SetProjection(dst.ExportToWkt())
         vdrv = ogr.GetDriverByName('MEM') or ogr.GetDriverByName('Memory')
         lds = vdrv.CreateDataSource('m')
@@ -232,21 +226,20 @@ def raster_means(path, band_index, wkts, scale=None, offset=None, srs_wkt=None):
         mask = mem.GetRasterBand(1).ReadAsArray() == 1
         if not mask.any():
             c = g.Centroid()
-            mask[min(h - 1, max(0, int((c.GetY() - gt[3]) / gt[5]) - r0)),
-                 min(w - 1, max(0, int((c.GetX() - gt[0]) / gt[1]) - c0))] = True
+            mask[min(bh - 1, max(0, int(((c.GetY() - gt[3]) / gt[5] - r0) * bh / h))),
+                 min(bw - 1, max(0, int(((c.GetX() - gt[0]) / gt[1] - c0) * bw / w)))] = True
         vals = arr[mask & valid(arr)]
-        if vals.size > MAX_SAMPLE_PIXELS:
-            vals = vals[::vals.size // MAX_SAMPLE_PIXELS + 1]
-        out.append((float(vals.mean()) * scale + offset, int(vals.size)) if vals.size else (None, 0))
+        n = int(round(vals.size * (w / bw) * (h / bh)))
+        out.append((float(np.median(vals)) * scale + offset, n) if vals.size else (None, 0))
         f = lyr = lds = mem = None
     ds = None
     return out
 
 
 def read_band_values(tile, iso_date, band, wkts):
-    """Reflectance of one band of the BDC composite for each sample (see raster_means)."""
-    return raster_means('/vsicurl/' + band_href(tile, iso_date, band), 1, wkts,
-                        scale=REFLECTANCE_SCALE, offset=0.0)
+    """Reflectance of one band of the BDC composite for each sample (see raster_medians)."""
+    return raster_medians(vsicurl(band_href(tile, iso_date, band)), 1, wkts,
+                          scale=REFLECTANCE_SCALE, offset=0.0)
 
 
 def cube_items(lon, lat, start, end):
@@ -260,11 +253,17 @@ def cube_items(lon, lat, start, end):
         'datetime': f'{start:%Y-%m-%d}T00:00:00Z/{end:%Y-%m-%d}T23:59:59Z',
         'limit': 500,
     }).encode('utf-8')
-    req = urllib.request.Request(STAC_URL, data=body, method='POST', headers={
-        'Content-Type': 'application/json', 'Accept': 'application/geo+json',
-        'User-Agent': 'SampleDesign-QGIS'})
-    with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
-        feats = json.loads(resp.read().decode('utf-8')).get('features') or []
+    for attempt in (0, 1):             # the catalogue sometimes answers 500 to one request
+        req = bdc_request(STAC_URL, data=body, method='POST', headers={
+            'Content-Type': 'application/json', 'Accept': 'application/geo+json'})
+        try:
+            with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
+                feats = json.loads(resp.read().decode('utf-8')).get('features') or []
+            break
+        except urllib.error.HTTPError as e:
+            if attempt or e.code < 500:
+                raise
+            time.sleep(1.5)
     out, tile = {}, None
     for f in feats:
         props = f.get('properties') or {}
@@ -294,9 +293,8 @@ def month_composites(tile, year, month=7):
         'query': {'bdc:tile': {'eq': tile}},
         'limit': 20,
     }).encode('utf-8')
-    req = urllib.request.Request(STAC_URL, data=body, method='POST', headers={
-        'Content-Type': 'application/json', 'Accept': 'application/geo+json',
-        'User-Agent': 'SampleDesign-QGIS'})
+    req = bdc_request(STAC_URL, data=body, method='POST', headers={
+        'Content-Type': 'application/json', 'Accept': 'application/geo+json'})
     with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
         feats = json.loads(resp.read().decode('utf-8')).get('features') or []
     out = []
@@ -321,11 +319,9 @@ def best_aligned_composites(tile, years, month=7):
     Returns {year: composite | None}.
     """
     by_year = {}
+    got, _ = workers.run_wait({y: (month_composites, tile, y, month) for y in years})
     for y in years:
-        try:
-            by_year[y] = month_composites(tile, y, month)
-        except Exception:
-            by_year[y] = []
+        by_year[y] = got.get(y, [])
     slots = None
     for comps in by_year.values():
         s = {c['slot'] for c in comps}
@@ -345,9 +341,9 @@ def write_rgb_vrt(path, hrefs):
     to 0-255). Nothing is written to disk. Returns an error message or None.
     """
     try:
-        src = gdal.Open('/vsicurl/' + hrefs[0])
+        src = gdal.Open(vsicurl(hrefs[0]))
     except Exception as e:
-        return str(e)
+        return explain(e)
     if src is None:
         return f'imagem não encontrada no BDC: {gdal.GetLastErrorMsg()}'
     xs, ys = src.RasterXSize, src.RasterYSize
@@ -361,7 +357,7 @@ def write_rgb_vrt(path, hrefs):
         bands.append(f'''  <VRTRasterBand dataType="Byte" band="{i}">
     <ColorInterp>{interp}</ColorInterp>
     <ComplexSource>
-      <SourceFilename relativeToVRT="0">{escape('/vsicurl/' + href)}</SourceFilename>
+      <SourceFilename relativeToVRT="0">{escape(vsicurl(href))}</SourceFilename>
       <SourceBand>1</SourceBand>
       <ScaleOffset>{-lo * ratio!r}</ScaleOffset>
       <ScaleRatio>{ratio!r}</ScaleRatio>
@@ -403,6 +399,8 @@ def load_tile_composites(tile, picks, log=None, month=7):
     group = project.layerTreeRoot().addGroup(f'{GROUP_PREFIX} — Tile {tile} ({meses[month - 1]}, menor nuvem)')
     group.setCustomProperty(LAYER_PROP, tile)
     subgroups = []
+    vrts, errs = workers.run_wait({y: (build_vrt_from, tile, c['date'], c['hrefs'])
+                                   for y, c in picks.items() if c}, 'gdal')
     for year, comp in picks.items():
         sub = group.addGroup(str(year))
         sub.setCustomProperty(LAYER_PROP, tile)
@@ -412,7 +410,7 @@ def load_tile_composites(tile, picks, log=None, month=7):
             sub.setName(f'{year} (indisponível)')
             continue
         d = comp['date']
-        path, err = build_vrt_from(tile, d, comp['hrefs'])
+        path, err = vrts.get(year) or (None, str(errs.get(year)))
         lyr = raster_layer(path, f'S2-16D_V2_{tile}_{d.replace("-", "")}.vrt') if path else None
         if err or lyr is None or not lyr.isValid():
             log(f'Imagem {year} do tile {tile}: {err or "o QGIS não conseguiu abrir o VRT."}')
@@ -449,21 +447,22 @@ def load_tile_images(tile, log=None, years=IMAGE_YEARS, ref=DEFAULT_REF):
     group = root.addGroup(_group_name(tile, ref))  # bottom of the legend: samples stay on top
     group.setCustomProperty(LAYER_PROP, tile)
     subgroups = []
+    vrts, errs = workers.run_wait({y: (build_vrt, tile, y, ref) for y in years}, 'gdal')
     for year in years:
         sub = group.addGroup(str(year))
         sub.setCustomProperty(LAYER_PROP, tile)
         subgroups.append(sub)
         try:
-            _load_year(project, sub, tile, year, log, ref)
+            _load_year(project, sub, tile, year, vrts.get(year) or (None, None, str(errs.get(year))), log, ref)
         except Exception as e:  # one failing year does not stop the others
             log(f'Imagem {year} do tile {tile}: {e}')
             sub.setName(f'{year} (indisponível)')
     return group, subgroups
 
 
-def _load_year(project, sub, tile, year, log, ref=DEFAULT_REF):
+def _load_year(project, sub, tile, year, vrt, log, ref=DEFAULT_REF):
     """RGB VRT (R11 G08 B04) of the reference day of the year, as a layer in the subgroup."""
-    path, d, err = build_vrt(tile, year, ref)
+    path, d, err = vrt
     if err:
         log(f'Imagem {year} do tile {tile}: {err}')
         sub.setName(f'{year} (indisponível)')
@@ -484,12 +483,21 @@ def _load_year(project, sub, tile, year, log, ref=DEFAULT_REF):
     log(f'Imagem {year} carregada: {lyr.name()}{nota}')
 
 
+def stop_rendering():
+    try:
+        from qgis.utils import iface
+        iface.mapCanvas().stopRendering()
+    except Exception:
+        pass
+
+
 def remove_images():
     """Removes the image layers/groups from the project and the VRTs from memory."""
     project = QgsProject.instance()
     ids = [lid for lid, lyr in project.mapLayers().items()
            if lyr.customProperty(LAYER_PROP) is not None]
     if ids:
+        stop_rendering()     # no drawing thread may be reading a VRT that is about to go
         project.removeMapLayers(ids)
     root = project.layerTreeRoot()
     # top-level groups only: year subgroups go with their parent

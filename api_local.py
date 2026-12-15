@@ -15,6 +15,7 @@ import re
 import html
 import socket
 import ssl
+import threading
 import time
 import urllib.parse
 from datetime import datetime, date
@@ -144,6 +145,8 @@ class ApiClient:
         # CRS requested when reading each collection (None = server default)
         self._crs_cache = {}
         self._storage_crs = {}
+        # one request at a time on the kept-alive connection, whatever the thread
+        self._lock = threading.RLock()
 
     # ------------------------------------------------------------------
     @property
@@ -201,11 +204,20 @@ class ApiClient:
                 url += '?' + urllib.parse.urlencode(clean)
         return url
 
+    def clone(self):
+        """Same address and key with its own connection, for queries in the background."""
+        return ApiClient(base_url=self.base_url, api_key=self.api_key, user=self.user,
+                         password=self.password, timeout=self.timeout, ca_bundle=self.ca_bundle)
+
     def _request(self, method, path, params=None, body=None):
         """
         HTTP request on a kept-alive connection, so HTTPS does not repeat the TLS
         handshake on every call.
         """
+        with self._lock:
+            return self._request_locked(method, path, params, body)
+
+    def _request_locked(self, method, path, params, body):
         data = json.dumps(body).encode('utf-8') if body is not None else None
         url = self._url(path, params)
         for tentativa in (1, 2):
@@ -260,7 +272,7 @@ class ApiClient:
                 return f'HTTP {status}: {title[:400]}'
             return f'HTTP {status} (veja o traceback na janela do pygeoapi ou no pygeoapi.log)'
         if len(txt) > 300:
-            txt = txt[:300] + '...'
+            txt = txt[:300]
         return f'HTTP {status}' + (f': {txt}' if txt else '')
 
     def collection_info(self, collection):

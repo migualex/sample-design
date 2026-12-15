@@ -4,23 +4,26 @@
 import hashlib
 import json
 import re
+import threading
 from datetime import datetime, timedelta
 
 try:
     import psycopg2
     import psycopg2.extras
+    import psycopg2.extensions
     PSYCOPG2_OK = True
 except ImportError:
     PSYCOPG2_OK = False
 
 from qgis.core import QgsVectorLayer, QgsDataSourceUri
 
+from .olofsson import pick_fields
 from .db_config import (
     DB_HOST, DB_PORT, DB_NAME,
     DB_ADMIN_USER, DB_ADMIN_PASS,
     DB_USER_USER, DB_USER_PASS,
     BIOMAS, CLASSES_POR_BIOMA,
-    DATABASE_CONFIG,
+    DATABASE_CONFIG, VALIDACAO_CAMADAS,
 )
 
 
@@ -50,6 +53,107 @@ def sanitize_text(text: str) -> str:
     r = re.sub(r'[^A-Za-z0-9]', '_', r)
     r = re.sub(r'_+', '_', r).strip('_')
     return r
+
+
+class ValidationTable:
+    """One validation table of the database. Its methods are called from a worker thread."""
+
+    def __init__(self, conn_args, schema, table, geom, pk, cols):
+        self._args, self._conn, self._lock = conn_args, None, threading.Lock()
+        self.schema, self.table, self.geom, self.pk = schema, table, geom, pk
+        self.f_original, self.f_label = pick_fields(cols)
+        self.f_tile = 'tile' if 'tile' in cols else None
+        write, options = cols.get(self.f_label, (False, None))
+        self.writable = bool(write and pk and self.f_label)
+        self.options = list(options or [])      # values accepted by the column ([] = any text)
+        self.total = self.done = 0
+        self.task = {}      # row of public.validation_tasks: who has the layer and its stage
+
+    @property
+    def key(self):
+        return f'{self.schema}.{self.table}'
+
+    @staticmethod
+    def _q(name):
+        return '"' + name.replace('"', '""') + '"'
+
+    def _from(self):
+        return f'{self._q(self.schema)}.{self._q(self.table)}'
+
+    def _label(self):
+        """SQL of the label ('' = pending)."""
+        if not self.f_label:
+            return "''"
+        return f"coalesce(nullif(btrim({self._q(self.f_label)}::text), 'NA'), '')"
+
+    def count(self, cur):
+        cur.execute(f"SELECT count(*), count(*) FILTER (WHERE {self._label()} <> '') FROM {self._from()}")
+        self.total, self.done = cur.fetchone()
+
+    def _run(self, fn):
+        """fn(cursor) in the connection kept for this table; opened again if it was dropped."""
+        with self._lock:
+            for attempt in (0, 1):
+                try:
+                    if self._conn is None or self._conn.closed:
+                        self._conn = DBManager._connect(*self._args)
+                        with self._conn.cursor() as cur:
+                            cur.execute("SET statement_timeout = 20000")
+                        self._conn.commit()
+                    with self._conn.cursor() as cur:
+                        out = fn(cur)
+                    self._conn.commit()
+                    return out
+                except (psycopg2.OperationalError, psycopg2.InterfaceError) as e:
+                    timeout = isinstance(e, psycopg2.extensions.QueryCanceledError)
+                    self._close()
+                    if attempt or timeout:
+                        raise
+                except Exception:
+                    self._conn.rollback()
+                    raise
+
+    def load(self):
+        """[(id, map class, label, tile, lon, lat)]"""
+        pk = self._q(self.pk) if self.pk else 'row_number() OVER ()'
+        tile = f'{self._q(self.f_tile)}::text' if self.f_tile else "''"
+        g = f'ST_Transform(ST_GeometryN({self._q(self.geom)}, 1), 4326)'
+
+        def run(cur):
+            cur.execute(f"""SELECT {pk}, {self._q(self.f_original)}::text, {self._label()}, {tile},
+                                   ST_X({g}), ST_Y({g})
+                              FROM {self._from()} WHERE NOT ST_IsEmpty({self._q(self.geom)}) ORDER BY 1""")
+            return cur.fetchall()
+        return self._run(run)
+
+    def save(self, ident, old, new):
+        """
+        Writes the label if it is still `old` in the table. Returns the label now stored: another
+        value than `new` means that someone else changed this point meanwhile (nothing is written).
+        """
+        def run(cur):
+            cur.execute(f"UPDATE {self._from()} SET {self._q(self.f_label)} = %s "
+                        f"WHERE {self._q(self.pk)} = %s AND {self._label()} = %s", (new or None, ident, old))
+            if cur.rowcount:
+                return new
+            cur.execute(f"SELECT {self._label()} FROM {self._from()} WHERE {self._q(self.pk)} = %s", (ident,))
+            row = cur.fetchone()
+            if row is None:
+                raise RuntimeError('o ponto não existe mais no banco')
+            return row[0]
+        return self._run(run)
+
+    def _close(self):
+        try:
+            if self._conn is not None:
+                self._conn.close()
+        except Exception:
+            pass
+        self._conn = None
+
+    def close(self):
+        with self._lock:
+            self._close()
 
 
 class DBManager:
@@ -95,8 +199,14 @@ class DBManager:
             )
         if not host:
             raise RuntimeError('Banco de dados não configurado (db_secrets.py ausente).')
+        # Without these limits a dropped network (VPN, Wi-Fi) holds the query for about 15 min on
+        # Linux, whose TCP retries far longer than on Windows, and QGIS freezes meanwhile
+        opts = {'connect_timeout': 8, 'keepalives': 1, 'keepalives_idle': 10,
+                'keepalives_interval': 5, 'keepalives_count': 3}
+        if psycopg2.extensions.libpq_version() >= 120000:
+            opts['tcp_user_timeout'] = 20000
         conn = psycopg2.connect(host=host, port=port, dbname=dbname,
-                                user=user, password=password, connect_timeout=8)
+                                user=user, password=password, **opts)
         conn.autocommit = False
         return conn
 
@@ -119,6 +229,130 @@ class DBManager:
     def _project_user_conn(self, biome, project_type):
         p = self._get_project_conn_params(biome, project_type)
         return self._connect(p['host'], p['port'], p['dbname'], p['user_user'], p['user_pass'])
+
+    # ------------------------------------------------------------------ validation
+    _TASK_COLS = ('analyst_1', 'start_date_1', 'finished_1', 'end_date_1',
+                  'analyst_2', 'start_date_2', 'finished_2', 'end_date_2')
+
+    def validation_tables(self, biome, project_type, admin=False):
+        """
+        Validation point tables of the project (VALIDACAO_CAMADAS) that the account may read:
+        [ValidationTable], each with its task. The account of the analysts sees and writes only
+        where the database allows it; administrators use their own account.
+        """
+        where, params = [], []
+        for item in VALIDACAO_CAMADAS.get((biome, project_type), ()):
+            schema, _, prefix = item.partition('.')
+            where.append('(g.f_table_schema = %s AND g.f_table_name LIKE %s)')
+            params += [schema, prefix.replace('_', r'\_') + '%']
+        if not where:
+            return []
+        p = self._get_project_conn_params(biome, project_type)
+        acc = 'admin' if admin else 'user'
+        args = (p['host'], p['port'], p['dbname'], p[f'{acc}_user'], p[f'{acc}_pass'])
+        conn = self._connect(*args)
+        out = []
+        try:
+            cur = conn.cursor()
+            cur.execute("SET statement_timeout = 30000")
+            cur.execute(f"""
+                SELECT g.f_table_schema, g.f_table_name, g.f_geometry_column, c.oid,
+                       (SELECT a.attname FROM pg_index i JOIN pg_attribute a
+                          ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+                         WHERE i.indrelid = c.oid AND i.indisprimary AND i.indnatts = 1)
+                  FROM geometry_columns g
+                  JOIN pg_namespace n ON n.nspname = g.f_table_schema
+                  JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = g.f_table_name
+                 WHERE g.type IN ('POINT', 'MULTIPOINT', 'GEOMETRY')
+                   AND g.f_table_name ILIKE '%%valida%%' AND has_table_privilege(c.oid, 'SELECT')
+                   AND ({' OR '.join(where)})
+                 ORDER BY 1, 2""", params)
+            for schema, table, geom, oid, pk in cur.fetchall():
+                cur.execute("""
+                    SELECT a.attname, has_column_privilege(a.attrelid, a.attnum, 'UPDATE'),
+                           (SELECT array_agg(e.enumlabel::text ORDER BY e.enumsortorder)
+                              FROM pg_enum e WHERE e.enumtypid = a.atttypid)
+                      FROM pg_attribute a WHERE a.attrelid = %s AND a.attnum > 0 AND NOT a.attisdropped
+                     ORDER BY a.attnum""", (oid,))
+                cols = {name: (write, options) for name, write, options in cur.fetchall()}
+                t = ValidationTable(args, schema, table, geom, pk, cols)
+                if t.f_original:
+                    t.count(cur)
+                    out.append(t)
+        finally:
+            conn.close()
+        if out:
+            tasks = self.validation_task(biome, project_type, None, None, 'list')
+            for t in out:
+                t.task = tasks.get(t.key, {})
+        return out
+
+    def validation_task(self, biome, project_type, layer, user, action):
+        """
+        Who has each validation layer and its stage, in public.validation_tasks (one analyst per
+        layer, then one auditor). action:
+          'list'         {layer: task} of every layer with a task
+          'lock'         takes the free layer for `user`
+          'lock_audit'   takes the audit of the finished layer for `user`
+          'finish'       ends the interpretation of `user`
+          'finish_audit' ends the audit of `user`
+          'release'      frees the layer (administrators); the labels stay
+        Returns the task of the layer ({} = free) or, for 'list', the dict of all of them.
+        """
+        conn = self._project_admin_conn(biome, project_type)
+        try:
+            cur = conn.cursor()
+            cur.execute("SET statement_timeout = 20000")
+            cur.execute("SELECT to_regclass('public.validation_tasks') IS NOT NULL")
+            if not cur.fetchone()[0]:
+                if action == 'list':
+                    return {}      # nobody took a layer yet: listing never writes to the database
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS public.validation_tasks (
+                        layer        VARCHAR(200) PRIMARY KEY,
+                        analyst_1    VARCHAR(100),
+                        start_date_1 TIMESTAMP,
+                        finished_1   BOOLEAN NOT NULL DEFAULT FALSE,
+                        end_date_1   TIMESTAMP,
+                        analyst_2    VARCHAR(100),
+                        start_date_2 TIMESTAMP,
+                        finished_2   BOOLEAN NOT NULL DEFAULT FALSE,
+                        end_date_2   TIMESTAMP)""")
+            if action == 'lock':
+                cur.execute("""
+                    INSERT INTO public.validation_tasks (layer, analyst_1, start_date_1) VALUES (%s, %s, now())
+                    ON CONFLICT (layer) DO UPDATE SET analyst_1 = EXCLUDED.analyst_1,
+                                                      start_date_1 = EXCLUDED.start_date_1
+                     WHERE validation_tasks.analyst_1 IS NULL""", (layer, user))
+            elif action == 'lock_audit':
+                cur.execute("""
+                    UPDATE public.validation_tasks SET analyst_2 = %s, start_date_2 = now()
+                     WHERE layer = %s AND finished_1 AND analyst_2 IS NULL""", (user, layer))
+            elif action == 'finish':
+                cur.execute("""
+                    UPDATE public.validation_tasks SET finished_1 = TRUE, end_date_1 = now()
+                     WHERE layer = %s AND analyst_1 = %s AND NOT finished_1""", (layer, user))
+            elif action == 'finish_audit':
+                cur.execute("""
+                    UPDATE public.validation_tasks SET finished_2 = TRUE, end_date_2 = now()
+                     WHERE layer = %s AND analyst_2 = %s AND NOT finished_2""", (layer, user))
+            elif action == 'release':
+                cur.execute("DELETE FROM public.validation_tasks WHERE layer = %s", (layer,))
+            elif action != 'list':
+                raise ValueError(action)
+            conn.commit()
+            cols = ', '.join(self._TASK_COLS)
+            if action == 'list':
+                cur.execute(f"SELECT layer, {cols} FROM public.validation_tasks")
+                return {r[0]: dict(zip(self._TASK_COLS, r[1:])) for r in cur.fetchall()}
+            cur.execute(f"SELECT {cols} FROM public.validation_tasks WHERE layer = %s", (layer,))
+            row = cur.fetchone()
+            return dict(zip(self._TASK_COLS, row)) if row else {}
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def test_connection(self):
         if not PSYCOPG2_OK:

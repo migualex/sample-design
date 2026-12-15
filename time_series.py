@@ -8,8 +8,7 @@
 
 import json
 import math
-import time
-from concurrent.futures import ThreadPoolExecutor
+import statistics
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -21,20 +20,18 @@ from qgis.PyQt.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDateEdit, QGridLayout, QGroupBox, QHBoxLayout,
     QLabel, QListWidget, QListWidgetItem, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
-from .bdc_images import (read_band_values, raster_means, cube_items, LAYER_PROP as IMAGES_PROP,
+from . import workers
+from .bdc_auth import explain, request as bdc_request, vsicurl
+from .bdc_images import (read_band_values, raster_medians, cube_items, LAYER_PROP as IMAGES_PROP,
                          REFLECTANCE_SCALE)
 from qgis.core import (QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsGeometry, QgsProject,
-                       QgsRasterLayer)
+                       QgsRasterLayer, QgsRectangle, Qgis)
 from qgis.PyQt import sip
 
 try:
     import numpy as np
 except ImportError:  # pragma: no cover - QGIS always ships numpy
     np = None
-try:
-    from scipy.signal import savgol_filter as _scipy_savgol
-except Exception:
-    _scipy_savgol = None
 try:
     from matplotlib.figure import Figure
     try:
@@ -51,8 +48,11 @@ WTSS_URL = 'https://data.inpe.br/bdc/wtss/v4'
 COVERAGES = ['S2-16D-2', 'LANDSAT-16D-1', 'CBERS4-WFI-16D-2', 'mod13q1-6.1']
 ATTRIBUTES = ['NDVI', 'EVI']
 MAX_SAMPLES = 25
-_TIMEOUT = 40
-_WORKERS = 6                      # parallel WTSS queries (one per sample)
+_TIMEOUT = 60
+# pixel size (m) of each cube: a polygon smaller than two pixels is read as a point
+PIXEL_SIZE = {'S2-16D-2': 10, 'LANDSAT-16D-1': 30, 'CBERS4-WFI-16D-2': 64, 'mod13q1-6.1': 250}
+MAX_POLYGON_HA = 2900             # the WTSS refuses polygons of 3000 ha or more
+MAX_CACHE = 300                   # series kept in memory
 _PREFETCH = ('NDVI', 'EVI', 'NBR')  # indices fetched with the first query of each sample
 
 
@@ -62,21 +62,23 @@ _PREFETCH = ('NDVI', 'EVI', 'NBR')  # indices fetched with the first query of ea
 _RETRIES = (1.5, 3.0, 6.0)   # waits (s) before each new try when the WTSS fails
 
 
-def _get_json(url):
-    """GET with automatic retries: the WTSS often answers HTTP 500 for a few seconds."""
+def _get_json(url, body=None):
+    """GET (or POST) with automatic retries: the WTSS often answers HTTP 500 for a few seconds."""
+    data = json.dumps(body).encode('utf-8') if body is not None else None
     for wait in _RETRIES + (None,):
+        workers.check()
         try:
-            req = urllib.request.Request(url, headers={'Accept': 'application/json',
-                                                       'User-Agent': 'SampleDesign-QGIS'})
+            req = bdc_request(url, data=data,
+                              headers={'Content-Type': 'application/json'} if data else None)
             with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
                 return json.loads(resp.read().decode('utf-8'))
         except urllib.error.HTTPError as e:
             if e.code < 500 or wait is None:
-                raise
+                raise RuntimeError(explain(e)) if e.code in (401, 403) else e
         except (urllib.error.URLError, TimeoutError, OSError):
             if wait is None:
                 raise
-        time.sleep(wait)
+        workers.pause(wait)
 
 
 _nodata_cache = {}
@@ -96,35 +98,91 @@ def nodata_values(coverage):
     return _nodata_cache[coverage]
 
 
-def fetch_series(coverage, lon, lat, start, end, attributes=ATTRIBUTES):
-    """
-    Time series of one location. start/end are date objects.
-    Returns (dates, {attribute: [float | None]}); nodata becomes None.
-    """
-    params = {
-        'attributes': ','.join(attributes),
-        'geom': json.dumps({'type': 'Point', 'coordinates': [round(lon, 7), round(lat, 7)]}),
+def _valid(v, nodata):
+    """True for a usable value (scaled reflectance or index)."""
+    return not (v is None or (isinstance(v, float) and math.isnan(v)) or not -1.0 <= v <= 1.0
+                or (nodata is not None and abs(v - nodata) < 1e-6))
+
+
+def _dates(timeline):
+    return [datetime.strptime(d[:10], '%Y-%m-%d').date() for d in timeline or []]
+
+
+def _query(endpoint, coverage, geojson, start, end, attributes):
+    return _get_json(f'{WTSS_URL}/{urllib.parse.quote(coverage)}/{endpoint}', {
+        'attributes': list(attributes), 'geom': geojson,
         'start_datetime': f'{start:%Y-%m-%d}T00:00:00Z',
-        'end_datetime': f'{end:%Y-%m-%d}T23:59:59Z',
-    }
-    url = f'{WTSS_URL}/{urllib.parse.quote(coverage)}/timeseries?{urllib.parse.urlencode(params)}'
-    js = _get_json(url)
-    results = js.get('results') or []
-    if not results:
-        raise RuntimeError(js.get('description') or 'sem resultado do WTSS')
-    ts = results[0].get('time_series') or {}
-    dates = [datetime.strptime(d[:10], '%Y-%m-%d').date() for d in ts.get('timeline', [])]
+        'end_datetime': f'{end:%Y-%m-%d}T23:59:59Z'})
+
+
+def fetch_series(coverage, geojson, start, end, attributes=ATTRIBUTES):
+    """
+    Time series of one sample. start/end are date objects, geojson is a dict in lon/lat:
+      Point                  -> the pixel of the point;
+      Polygon, MultiPolygon  -> on each date, the MEDIAN of the pixels inside the polygon.
+    Returns (dates, {attribute: [float | None]}); no data becomes None.
+    """
     nodata = nodata_values(coverage)
+    if geojson['type'] != 'Point':
+        res = _query('summarize', coverage, geojson, start, end, attributes).get('results') or {}
+        stats = res.get('values') or {}
+        dates = _dates(res.get('timeline'))
+        if not stats or not dates:
+            raise RuntimeError('sem resultado do WTSS')
+        # the service includes the pixels without data in its statistics. When only part of
+        # the polygon has no data, the median is calculated here, without those pixels.
+        misto = any(not _valid(lo, nodata.get(a)) and not _all_nodata(s, i, nodata.get(a))
+                    for a, s in stats.items() for i, lo in enumerate(s.get('min') or []))
+        if not misto:
+            return dates, {a: [float(v) if _valid(v, nodata.get(a)) else None
+                               for v in s.get('median') or []] for a, s in stats.items()}
+    js = _query('timeseries', coverage, geojson, start, end, attributes)
+    pixels = [r.get('time_series') or {} for r in js.get('results') or []]
+    if not pixels:
+        raise RuntimeError(js.get('description') or 'sem resultado do WTSS')
+    dates = _dates(pixels[0].get('timeline'))
     values = {}
-    for attr, vals in (ts.get('values') or {}).items():
+    for attr in (pixels[0].get('values') or {}):
         nd = nodata.get(attr)
-        clean = []
-        for v in vals:
-            bad = (v is None or (nd is not None and abs(v - nd) < 1e-6)
-                   or not -1.0 <= v <= 1.0 or (isinstance(v, float) and math.isnan(v)))
-            clean.append(None if bad else float(v))
-        values[attr] = clean
+        cols = [p['values'][attr] for p in pixels]
+        vals = []
+        for i in range(len(dates)):
+            ok = [c[i] for c in cols if i < len(c) and _valid(c[i], nd)]
+            vals.append(float(statistics.median(ok)) if ok else None)
+        values[attr] = vals
     return dates, values
+
+
+def _all_nodata(stat, i, nodata):
+    """True when no pixel of the polygon has data on that date."""
+    hi = (stat.get('max') or [])[i:i + 1]
+    return not hi or not _valid(hi[0], nodata)
+
+
+def sample_geometry(geom, crs, coverage):
+    """
+    (GeoJSON in lon/lat, approximate number of pixels) of a sample for the WTSS. Points, and
+    polygons too small to have pixels of their own, become the point of the centre.
+    """
+    dst = QgsCoordinateReferenceSystem('EPSG:4326')
+    g = QgsGeometry(geom)
+    if crs is not None and crs.isValid() and crs != dst:
+        g.transform(QgsCoordinateTransform(crs, dst, QgsProject.instance()))
+    c = g.centroid().asPoint()
+    m2 = 111320.0 * math.cos(math.radians(c.y())) * 110540.0     # m2 of one square degree
+    px2 = PIXEL_SIZE.get(coverage, 30) ** 2
+    area = g.area() * m2 if g.type() == Qgis.GeometryType.Polygon else 0.0
+    if area < 2 * px2:
+        return {'type': 'Point', 'coordinates': [round(c.x(), 7), round(c.y(), 7)]}, 1
+    if area > MAX_POLYGON_HA * 10000:
+        # larger than the service accepts: the part around the centre
+        half = math.sqrt(MAX_POLYGON_HA * 10000) / 2
+        dx, dy = half * 110540.0 / m2, half / 110540.0
+        part = g.intersection(QgsGeometry.fromRect(QgsRectangle(c.x() - dx, c.y() - dy,
+                                                                c.x() + dx, c.y() + dy)))
+        if not part.isEmpty() and part.area() > 0:
+            g, area = part, part.area() * m2
+    return json.loads(g.asJson(7)), max(1, int(round(area / px2)))
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -151,13 +209,20 @@ def _fill_gaps(values):
     return out
 
 
-def _savgol_numpy(y, window, order):
-    """Savitzky-Golay by least-squares convolution (used if scipy is missing)."""
+def _savgol(y, window, order):
+    """
+    Savitzky-Golay by least squares; at the ends, the polynomial of the first/last window
+    (same result as scipy.signal.savgol_filter). Written with numpy so the plugin does not load
+    SciPy, which brings a second OpenBLAS with one more thread per CPU into QGIS.
+    """
     half = window // 2
     x = np.arange(-half, half + 1, dtype=float)
-    coeffs = np.linalg.pinv(np.vander(x, order + 1, increasing=True))[0]
-    padded = np.concatenate([np.full(half, y[0]), y, np.full(half, y[-1])])
-    return np.convolve(padded, coeffs[::-1], mode='valid')
+    a = np.vander(x, order + 1, increasing=True)
+    fit = a @ np.linalg.pinv(a)          # row i: weights of the fitted value at position i
+    out = np.convolve(y, fit[half][::-1], mode='same')
+    out[:half] = fit[:half] @ y[:window]
+    out[-half:] = fit[-half:] @ y[-window:]
+    return out
 
 
 def savitzky_golay(values, window=7, order=2):
@@ -176,9 +241,7 @@ def savitzky_golay(values, window=7, order=2):
     if window < 3 or order < 1:
         return filled
     y = np.asarray(filled, dtype=float)
-    if _scipy_savgol is not None:
-        return list(_scipy_savgol(y, window, order, mode='interp'))
-    return list(_savgol_numpy(y, window, order))
+    return list(_savgol(y, window, order))
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -308,11 +371,15 @@ class TimeSeriesPanel(QWidget):
         self._spec_bands = None     # [(band index, label)] of a user image (None = BDC bands)
         self._spectra = {}          # sample id -> (observation date, {band: reflectance})
         self._spec_cache = {}
+        self._job = None            # running query of the temporal series
+        self._job_spec = None       # running query of the spectral signature
+        self._note = ''             # extra text for the status line of the query in progress
         lay = QVBoxLayout(self)
         lay.setContentsMargins(4, 6, 4, 4)
         lay.setSpacing(6)
 
-        hint = QLabel(('Série temporal das amostras (BDC/WTSS), suavizada com Savitzky-Golay. '
+        hint = QLabel(('Série temporal das amostras (BDC/WTSS): mediana dos pixels dentro de cada polígono, '
+            'suavizada com Savitzky-Golay. '
             'Clique numa amostra da lista para ver só ela.'))
         hint.setWordWrap(True)
         hint.setStyleSheet('color:#8A93A2; font-size:7.5pt;')
@@ -483,7 +550,14 @@ class TimeSeriesPanel(QWidget):
             self._spectra = {}
             self._fetch_spectral(self._samples)
 
+    def _stop(self):
+        for job in (self._job, self._job_spec):
+            if job is not None:
+                job.cancel()
+        self._job = self._job_spec = None
+
     def unload(self):
+        self._stop()
         prj = QgsProject.instance()
         for sig in (prj.layersAdded, prj.layersRemoved):
             try:
@@ -517,6 +591,7 @@ class TimeSeriesPanel(QWidget):
         return self.combo_attr.currentData() or self.combo_attr.currentText()
 
     def clear(self):
+        self._stop()
         self._samples = []
         self._series = {}
         self._spectra = {}
@@ -527,7 +602,7 @@ class TimeSeriesPanel(QWidget):
         self.redraw()
 
     def _on_coverage_changed(self, _):
-        self._fill_attributes()
+        self._attrs_loaded = False     # bands of the new cube: read by _fetch, in the background
         self._series = {}
         self._fetch(self._samples)
 
@@ -589,103 +664,114 @@ class TimeSeriesPanel(QWidget):
         self._series = {}
         self._spectra = {}
         self._focus = None
+        self._note = f' Mostrando as {MAX_SAMPLES} primeiras ({extra} ficaram de fora).' if extra > 0 else ''
         self._fetch(self._samples)
         self._fetch_spectral(self._samples)
-        if extra > 0:
-            self.lbl_status.setText(self.lbl_status.text() +
-                                    f' Mostrando as {MAX_SAMPLES} primeiras ({extra} ficaram de fora).')
 
     def _period(self):
         return self.date_start.date().toPyDate(), self.date_end.date().toPyDate()
 
+    @staticmethod
+    def _keep(cache, key, value):
+        """Stores in a cache of limited size (the oldest entry leaves)."""
+        while len(cache) >= MAX_CACHE:
+            cache.pop(next(iter(cache)))
+        cache[key] = value
+
     def _fetch(self, samples):
-        """Fetches the current attribute for the samples that do not have it yet, then redraws."""
+        """Queries the checked attributes for the samples that do not have them yet, then redraws.
+        The query runs in the background; a new one replaces it."""
+        if self._job is not None:
+            self._job.cancel()
+            self._job = None
         if not self._attrs_loaded:
-            self._attrs_loaded = True
-            self._fill_attributes()
+            cov = self.combo_cov.currentText()
+
+            def prontas(_res, _err):
+                self._attrs_loaded = True
+                self._job = None
+                self._fill_attributes()
+                self._fetch(self._samples)
+            self.lbl_status.setText(f'Consultando o WTSS ({cov})')
+            # bands and no data values, kept in the module caches and read by the next tasks
+            self._job = workers.Job({'b': (coverage_attributes, cov), 'n': (nodata_values, cov)},
+                                    on_done=prontas)
+            return
         cov, attrs = self.combo_cov.currentText(), self.wanted_attributes()
-        attr = ', '.join(attrs) if attrs else '-'
         start, end = self._period()
         if start >= end:
             self.lbl_status.setText('A data inicial deve ser anterior à final.')
             return
-        dst = QgsCoordinateReferenceSystem('EPSG:4326')
-        erros = []
+
         def missing(s):
             have = self._series.get(s['id'], (None, {}))[1]
             return [a for a in attrs if a not in have]
-        todo = [s for s in samples if missing(s)]
-        if todo:
-            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            # the indices come along with the first query of each sample, so ticking them
-            # later needs no new request
-            available = {n for n in self.band_checks} or set(_PREFETCH)
-            prefetch = [a for a in _PREFETCH if a in available]
-            jobs = []
-            for s in todo:
-                pt = s['geom'].centroid().asPoint()  # the point itself for point samples
-                src = s.get('crs')
-                if src is not None and src.isValid() and src != dst:
-                    pt = QgsCoordinateTransform(src, dst, QgsProject.instance()).transform(pt)
-                have = self._series.get(s['id'], (None, {}))[1]
-                need = missing(s) + [a for a in prefetch if a not in have and a not in attrs]
-                jobs.append((s, (cov, tuple(need), round(pt.x(), 6), round(pt.y(), 6), start, end)))
-            nodata_values(cov)  # filled once here, read by the worker threads
-            # samples are queried in parallel (network only in the threads; Qt stays here)
-            pending = {}
-            with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
-                for s, key in jobs:
-                    if key not in self._cache:
-                        pending[s['id']] = pool.submit(fetch_series, cov, key[2], key[3], start, end,
-                                                       list(key[1]))
-                while any(not f.done() for f in pending.values()):
-                    done = sum(1 for f in pending.values() if f.done())
-                    self.lbl_status.setText(f'Consultando o WTSS ({cov}, {attr}): '
-                                            f'{done} de {len(pending)} amostra(s)...')
-                    QApplication.processEvents()
-                    time.sleep(0.05)
-            falhas = []
-            for s, key in jobs:
-                if key not in self._cache:
-                    try:
-                        self._cache[key] = pending[s['id']].result()
-                    except Exception as e:
-                        falhas.append((s, key, e))
+        # the indices come along with the first query of each sample, so ticking them later
+        # needs no new request
+        available = set(self.band_checks) or set(_PREFETCH)
+        jobs, tasks = [], {}
+        for s in samples:
+            if not missing(s):
+                continue
+            have = self._series.get(s['id'], (None, {}))[1]
+            need = missing(s) + [a for a in _PREFETCH if a in available and a not in have and a not in attrs]
+            geo, _npx = sample_geometry(s['geom'], s.get('crs'), cov)
+            key = (cov, tuple(need), json.dumps(geo), start, end)
+            jobs.append((s, key))
+            if key not in self._cache:
+                tasks[key] = (fetch_series, cov, geo, start, end, need)
+        self._from_images = 0
+        if not tasks:
+            self._fetch_done(jobs, {}, cov, start, end)
+            return
+        nome = ', '.join(attrs) or '-'
+
+        def progresso(done, total):
+            self.lbl_status.setText(f'Consultando o WTSS ({cov}, {nome}): {done} de {total} amostra(s)')
+
+        def fim(_results, errors):
+            self._job = None
+            falhas = [(s, k) for s, k in jobs if k in errors]
             # WTSS still failing after the retries: the series is read from the image files of
             # the same cube shown on the map (S2-16D only)
             if falhas and cov == SPECTRAL_COVERAGE:
-                self._series_from_images(falhas, start, end)
-            for s, key in jobs:
-                try:
-                    if key not in self._cache:
-                        e = next((x[2] for x in falhas if x[0] is s), 'sem dados')
-                        raise RuntimeError(e)
-                    dates, values = self._cache[key]
-                except Exception as e:
-                    erros.append(f'{s["id"]}: {e}')
-                    continue
-                old = self._series.get(s['id'])
-                merged = dict(old[1]) if old and old[0] == dates else {}
-                merged.update(values)
-                self._series[s['id']] = (dates, merged)
-        finally:
-            if todo:
-                QApplication.restoreOverrideCursor()
+                self._series_from_images(falhas, jobs, errors, cov, start, end)
+            else:
+                self._fetch_done(jobs, errors, cov, start, end)
+        # each series enters the cache as it arrives, so a replaced query loses nothing
+        self._job = workers.Job(tasks, on_done=fim, on_progress=progresso,
+                                on_result=lambda k, v: self._keep(self._cache, k, v))
+
+    def _fetch_done(self, jobs, errors, cov, start, end):
+        erros = []
+        for s, key in jobs:
+            if key not in self._cache:
+                erros.append(f'{s["id"]}: {errors.get(key) or "sem dados"}')
+                continue
+            dates, values = self._cache[key]
+            old = self._series.get(s['id'])
+            merged = dict(old[1]) if old and old[0] == dates else {}
+            merged.update(values)
+            self._series[s['id']] = (dates, merged)
         self._refresh_list()
         n = sum(1 for s in self._samples if s['id'] in self._series)
-        msg = f'{n} série(s) de {cov}, {start:%d/%m/%Y} a {end:%d/%m/%Y}.'
+        msg = (f'{n} série(s) de {cov}, {start:%d/%m/%Y} a {end:%d/%m/%Y} '
+               '(mediana dos pixels de cada polígono).')
         if self._from_images:
             msg += (f' WTSS indisponível: {self._from_images} série(s) lida(s) direto das imagens '
                     'do BDC.')
             self._from_images = 0
         if erros:
             msg += f' {len(erros)} erro(s): {erros[0]}'
-        self.lbl_status.setText(msg)
+        self.lbl_status.setText(msg + self._note)
         self.redraw()
 
     def _fetch_spectral(self, samples):
-        """Reflectance of the 10 m and 20 m bands of each sample in the image shown on the map."""
+        """Reflectance of the 10 m and 20 m bands of each sample on the date of the image shown on
+        the map: median of the pixels of the polygon, from the WTSS (background query)."""
+        if self._job_spec is not None:
+            self._job_spec.cancel()
+            self._job_spec = None
         if not samples:
             self._redraw_spectral()
             return
@@ -698,96 +784,82 @@ class TimeSeriesPanel(QWidget):
             self._redraw_spectral()
             return
         tile, d = img
-        dst = QgsCoordinateReferenceSystem('EPSG:4326')
-        todo, wkts, pts = [], [], []
+        todo, tasks, npx = {}, {}, {}
+        bands = [b for b, _, _ in SPECTRAL_BANDS] + list(SPECTRAL_INDICES)
+        da = date.fromisoformat(d)
         for s in samples:
-            key = (tile, d, s['id'])
+            geo, n = sample_geometry(s['geom'], s.get('crs'), SPECTRAL_COVERAGE)
+            key = (tile, d, json.dumps(geo))
             if key in self._spec_cache:
                 self._spectra[s['id']] = self._spec_cache[key]
                 continue
-            geom = QgsGeometry(s['geom'])
-            src = s.get('crs')
-            if src is not None and src.isValid() and src != dst:
-                geom.transform(QgsCoordinateTransform(src, dst, QgsProject.instance()))
-            todo.append(s)
-            wkts.append(geom.asWkt())
-            pt = geom.centroid().asPoint()
-            pts.append((round(pt.x(), 6), round(pt.y(), 6)))
+            todo[s['id']] = (s, key)
+            npx[s['id']] = n
+            tasks[s['id']] = (fetch_series, SPECTRAL_COVERAGE, geo, da, da, bands)
+        if not tasks:
+            self._spectral_done(d, 0, [])
+            return
         erros = []
-        bands = [b for b, _, _ in SPECTRAL_BANDS] + list(SPECTRAL_INDICES)
-        da = date.fromisoformat(d)
-        via_imagem = 0
-        if todo:
-            # 1) WTSS, the same service of the temporal series: one light query per sample
-            #    (the pixel of the centroid, on the date of the image shown on the map)
-            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-            try:
-                nodata_values(SPECTRAL_COVERAGE)   # filled here, read by the threads
-                pending = {}
-                with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
-                    for s, (lon, lat) in zip(todo, pts):
-                        pending[s['id']] = pool.submit(fetch_series, SPECTRAL_COVERAGE, lon, lat,
-                                                       da, da, bands)
-                    while any(not f.done() for f in pending.values()):
-                        done = sum(1 for f in pending.values() if f.done())
-                        self.lbl_spec.setText(f'Assinatura espectral: consultando o WTSS ({_br(d)}), '
-                                              f'{done} de {len(pending)} amostra(s)...')
-                        QApplication.processEvents()
-                        time.sleep(0.05)
-                resto, resto_wkts = [], []
-                for s, w in zip(todo, wkts):
-                    sp = None
-                    try:
-                        dates, vals = pending[s['id']].result()
-                        if da in dates:
-                            i = dates.index(da)
-                            sp = {b: (vals.get(b) or [None] * len(dates))[i] for b in bands}
-                    except Exception as e:
-                        erros.append(f'WTSS: {e}')
-                    if sp and any(sp.get(b) is not None for b, _, _ in SPECTRAL_BANDS):
-                        self._spec_cache[(tile, d, s['id'])] = (d, sp, 1)
-                        self._spectra[s['id']] = (d, sp, 1)
-                    else:
-                        resto.append(s); resto_wkts.append(w)
-            finally:
-                QApplication.restoreOverrideCursor()
-            todo, wkts = resto, resto_wkts
-            via_imagem = len(todo)
-        if todo:
-            # 2) WTSS unavailable: read the image files (slower)
-            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-            try:
-                pending = {}
-                # one thread per band: each opens the band COG and reads the sample pixels
-                with ThreadPoolExecutor(max_workers=len(bands)) as pool:
-                    for b in bands:
-                        pending[b] = pool.submit(read_band_values, tile, d, b, wkts)
-                    while any(not f.done() for f in pending.values()):
-                        done = sum(1 for f in pending.values() if f.done())
-                        self.lbl_spec.setText(f'Assinatura espectral: lendo a imagem de {_br(d)} '
-                                              f'({done} de {len(bands)} arquivos)...')
-                        QApplication.processEvents()
-                        time.sleep(0.05)
-                values = {}
-                for b, f in pending.items():
-                    try:
-                        values[b] = f.result()
-                    except Exception as e:
-                        erros.append(f'{b}: {e}')
-                        values[b] = [(None, 0)] * len(todo)
-                for i, s in enumerate(todo):
-                    sp = {b: values[b][i][0] for b in bands}
-                    npx = max(values[b][i][1] for b, _, _ in SPECTRAL_BANDS)
+
+        def guarda(sid, sp, n):
+            self._keep(self._spec_cache, todo[sid][1], (d, sp, n))
+            self._spectra[sid] = (d, sp, n)
+
+        def progresso(done, total):
+            self.lbl_spec.setText(f'Assinatura espectral: consultando o WTSS ({_br(d)}), '
+                                  f'{done} de {total} amostra(s)')
+
+        def fim(results, errors):
+            self._job_spec = None
+            erros.extend(f'WTSS: {e}' for e in errors.values())
+            resto = []
+            for sid in todo:
+                dates, vals = results.get(sid, ([], {}))
+                sp = None
+                if da in dates:
+                    i = dates.index(da)
+                    sp = {b: (vals.get(b) or [None] * len(dates))[i] for b in bands}
+                if sp and any(sp.get(b) is not None for b, _, _ in SPECTRAL_BANDS):
+                    guarda(sid, sp, npx[sid])
+                else:
+                    resto.append(sid)
+            if not resto:
+                self._spectral_done(d, 0, erros)
+                return
+            # WTSS unavailable: the image files (slower), one task per band
+            wkts = [self._wkt(todo[sid][0]) for sid in resto]
+
+            def prog2(done, total):
+                self.lbl_spec.setText(f'Assinatura espectral: lendo a imagem de {_br(d)} '
+                                      f'({done} de {total} arquivos)')
+
+            def fim2(values, errs2):
+                self._job_spec = None
+                erros.extend(f'{b}: {explain(e)}' for b, e in errs2.items())
+                for i, sid in enumerate(resto):
+                    col = {b: values[b][i] if b in values else (None, 0) for b in bands}
+                    sp = {b: v[0] for b, v in col.items()}
                     if any(sp.get(b) is not None for b, _, _ in SPECTRAL_BANDS):
-                        self._spec_cache[(tile, d, s['id'])] = (d, sp, npx)
-                        self._spectra[s['id']] = (d, sp, npx)
-            finally:
-                QApplication.restoreOverrideCursor()
+                        guarda(sid, sp, max(col[b][1] for b, _, _ in SPECTRAL_BANDS))
+                self._spectral_done(d, len(resto), erros)
+            self._job_spec = workers.Job({b: (read_band_values, tile, d, b, wkts) for b in bands}, 'gdal',
+                                         on_done=fim2, on_progress=prog2)
+        self._job_spec = workers.Job(tasks, on_done=fim, on_progress=progresso)
+
+    @staticmethod
+    def _wkt(s):
+        dst = QgsCoordinateReferenceSystem('EPSG:4326')
+        geom = QgsGeometry(s['geom'])
+        src = s.get('crs')
+        if src is not None and src.isValid() and src != dst:
+            geom.transform(QgsCoordinateTransform(src, dst, QgsProject.instance()))
+        return geom.asWkt()
+
+    def _spectral_done(self, d, via_imagem, erros):
         msg = (f'Assinatura espectral (WTSS) da data da imagem em exibição: S2-16D de {_br(d)}, '
-               'bandas de 10 m e 20 m, no pixel do centro de cada amostra.')
+               'bandas de 10 m e 20 m, mediana dos pixels de cada polígono (pontos: o pixel do ponto).')
         if via_imagem:
-            msg += (f' WTSS indisponível: {via_imagem} amostra(s) lida(s) direto da imagem '
-                    '(média dos pixels dentro da amostra).')
+            msg += f' WTSS indisponível: {via_imagem} amostra(s) lida(s) direto da imagem.'
             erros = [e for e in erros if not e.startswith('WTSS')]
         if erros:
             msg += f' {len(erros)} erro(s): {erros[0]}'
@@ -811,49 +883,38 @@ class TimeSeriesPanel(QWidget):
         path = lyr.source().split('|')[0]
         n = lyr.bandCount()
         self._spec_bands = [(i, lyr.bandName(i)) for i in range(1, n + 1)]
-        dst = QgsCoordinateReferenceSystem('EPSG:4326')
         todo, wkts = [], []
         for s in samples:
             key = (layer_id, s['id'])
             if key in self._spec_cache:
                 self._spectra[s['id']] = self._spec_cache[key]
                 continue
-            geom = QgsGeometry(s['geom'])
-            src = s.get('crs')
-            if src is not None and src.isValid() and src != dst:
-                geom.transform(QgsCoordinateTransform(src, dst, QgsProject.instance()))
             todo.append(s)
-            wkts.append(geom.asWkt())
-        erros = []
+            wkts.append(self._wkt(s))
+        nome, crs = lyr.name(), lyr.crs().toWkt()
+
+        def progresso(done, total):
+            self.lbl_spec.setText(f'Assinatura espectral: lendo "{nome}" ({done} de {total} bandas)')
+
+        def fim(values, errors):
+            self._job_spec = None
+            for j, s in enumerate(todo):
+                col = {i: values[i][j] if i in values else (None, 0) for i, _ in self._spec_bands}
+                if any(v[0] is not None for v in col.values()):
+                    sp = (nome, {i: v[0] for i, v in col.items()}, max(v[1] for v in col.values()))
+                    self._keep(self._spec_cache, (layer_id, s['id']), sp)
+                    self._spectra[s['id']] = sp
+            self._layer_done(samples, nome, n, [f'banda {i}: {e}' for i, e in errors.items()])
         if todo:
-            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-            try:
-                with ThreadPoolExecutor(max_workers=min(8, n)) as pool:
-                    fut = {i: pool.submit(raster_means, path, i, wkts, None, None, lyr.crs().toWkt())
-                           for i, _ in self._spec_bands}
-                    while any(not f.done() for f in fut.values()):
-                        done = sum(1 for f in fut.values() if f.done())
-                        self.lbl_spec.setText(f'Assinatura espectral: lendo "{lyr.name()}" '
-                                              f'({done} de {n} bandas)...')
-                        QApplication.processEvents()
-                        time.sleep(0.05)
-                values = {}
-                for i, f in fut.items():
-                    try:
-                        values[i] = f.result()
-                    except Exception as e:
-                        erros.append(f'banda {i}: {e}')
-                        values[i] = [(None, 0)] * len(todo)
-                for j, s in enumerate(todo):
-                    sp = {i: values[i][j][0] for i, _ in self._spec_bands}
-                    npx = max(values[i][j][1] for i, _ in self._spec_bands)
-                    if any(v is not None for v in sp.values()):
-                        self._spec_cache[(layer_id, s['id'])] = (lyr.name(), sp, npx)
-                        self._spectra[s['id']] = (lyr.name(), sp, npx)
-            finally:
-                QApplication.restoreOverrideCursor()
+            self._job_spec = workers.Job(
+                {i: (raster_medians, path, i, wkts, None, None, crs) for i, _ in self._spec_bands},
+                'gdal', on_done=fim, on_progress=progresso)
+        else:
+            self._layer_done(samples, nome, n, [])
+
+    def _layer_done(self, samples, nome, n, erros):
         fora = [s['id'] for s in samples if s['id'] not in self._spectra]
-        msg = (f'Assinatura espectral de "{lyr.name()}" ({n} banda(s)). Quadrados e polígonos: média '
+        msg = (f'Assinatura espectral de "{nome}" ({n} banda(s)). Quadrados e polígonos: mediana '
                'dos pixels com centro dentro da amostra; pontos: o pixel do ponto.')
         if fora:
             msg += f' Fora da imagem ou sem dado: {", ".join(str(x) for x in fora)}.'
@@ -862,58 +923,73 @@ class TimeSeriesPanel(QWidget):
         self.lbl_spec.setText(msg)
         self._redraw_spectral()
 
-    def _series_from_images(self, falhas, start, end):
+    def _series_from_images(self, falhas, jobs, errors, cov, start, end):
         """
-        Time series of the samples the WTSS did not answer, read from the S2-16D image files
-        (one file per date and band, only the pixel of each sample is downloaded).
+        Time series of the samples the WTSS did not answer, read from the S2-16D image files (one
+        file per date and band; only the pixels of the samples are downloaded, median of each
+        polygon). Samples are handled in groups of the same tile, one group after the other.
         """
-        restantes = list(falhas)
-        while restantes:
-            s0, key0, _ = restantes[0]
-            try:
-                self.lbl_status.setText('WTSS indisponível: buscando as imagens do BDC do período...')
-                QApplication.processEvents()
-                items = cube_items(key0[2], key0[3], start, end)
-            except Exception:
-                return
+        if not falhas:
+            self._fetch_done(jobs, errors, cov, start, end)
+            return
+        wanted = set(self.wanted_attributes())
+        c0 = self._centre(falhas[0][0])
+        self.lbl_status.setText('WTSS indisponível: buscando as imagens do BDC do período')
+
+        def com_itens(res, err):
+            self._job = None
+            items = res.get('i')
             if not items:
+                if 'i' in err:
+                    errors.update({k: err['i'] for _, k in falhas})
+                self._fetch_done(jobs, errors, cov, start, end)
                 return
             x0, y0, x1, y1 = items[0][2] or (-180, -90, 180, 90)
-            grupo = [r for r in restantes if x0 <= r[1][2] <= x1 and y0 <= r[1][3] <= y1] or restantes[:1]
-            restantes = [r for r in restantes if r not in grupo]
+            grupo = []
+            for s, k in falhas:
+                x, y = self._centre(s)
+                if x0 <= x <= x1 and y0 <= y <= y1:
+                    grupo.append((s, k))
+            grupo = grupo or falhas[:1]
+            restantes = [r for r in falhas if r not in grupo]
             # only the checked bands/indices (each one is a file per date)
-            wanted = set(self.wanted_attributes())
-            attrs = sorted({a for _, k, _ in grupo for a in k[1] if a in wanted} or
-                           {a for _, k, _ in grupo for a in k[1]})
-            wkts = [f'POINT({k[2]} {k[3]})' for _, k, _ in grupo]
-            jobs = [(i, a, it[3].get(a)) for i, it in enumerate(items) for a in attrs if it[3].get(a)]
-            res = {}
-            with ThreadPoolExecutor(max_workers=16) as pool:
-                fut = {(i, a): pool.submit(raster_means, '/vsicurl/' + href, 1, wkts, REFLECTANCE_SCALE, 0.0)
-                       for i, a, href in jobs}
-                while any(not f.done() for f in fut.values()):
-                    done = sum(1 for f in fut.values() if f.done())
-                    self.lbl_status.setText(f'WTSS indisponível: lendo as imagens do BDC '
-                                            f'({done} de {len(fut)} arquivos)...')
-                    QApplication.processEvents()
-                    time.sleep(0.05)
-                for k, f in fut.items():
-                    try:
-                        res[k] = f.result()
-                    except Exception:
-                        res[k] = [(None, 0)] * len(grupo)
-            dates = [date(int(it[0][:4]), int(it[0][5:7]), int(it[0][8:10])) for it in items]
-            for j, (s, key, _) in enumerate(grupo):
-                values = {}
-                for a in attrs:
-                    vals = []
-                    for i in range(len(items)):
-                        v = res.get((i, a), [(None, 0)] * len(grupo))[j][0]
-                        vals.append(v if v is not None and -1.0 <= v <= 1.0 else None)
-                    values[a] = vals
-                if any(v is not None for vs in values.values() for v in vs):
-                    self._cache[key] = (dates, values)
-                    self._from_images += 1
+            attrs = sorted({a for _, k in grupo for a in k[1] if a in wanted} or
+                           {a for _, k in grupo for a in k[1]})
+            wkts = [self._wkt(s) for s, _ in grupo]
+            tasks = {(i, a): (raster_medians, vsicurl(it[3][a]), 1, wkts, REFLECTANCE_SCALE, 0.0)
+                     for i, it in enumerate(items) for a in attrs if it[3].get(a)}
+
+            def progresso(done, total):
+                self.lbl_status.setText(f'WTSS indisponível: lendo as imagens do BDC '
+                                        f'({done} de {total} arquivos)')
+
+            def fim(res2, _err2):
+                self._job = None
+                dates = [date.fromisoformat(it[0][:10]) for it in items]
+                for j, (s, key) in enumerate(grupo):
+                    values = {}
+                    for a in attrs:
+                        vals = [res2[(i, a)][j][0] if (i, a) in res2 else None for i in range(len(items))]
+                        values[a] = [v if v is not None and -1.0 <= v <= 1.0 else None for v in vals]
+                    if any(v is not None for vs in values.values() for v in vs):
+                        self._keep(self._cache, key, (dates, values))
+                        self._from_images += 1
+                self._series_from_images(restantes, jobs, errors, cov, start, end)
+            if tasks:
+                self._job = workers.Job(tasks, 'gdal', on_done=fim, on_progress=progresso)
+            else:
+                self._series_from_images(restantes, jobs, errors, cov, start, end)
+        self._job = workers.Job({'i': (cube_items, c0[0], c0[1], start, end)}, on_done=com_itens)
+
+    @staticmethod
+    def _centre(s):
+        """(lon, lat) of the centre of the sample."""
+        dst = QgsCoordinateReferenceSystem('EPSG:4326')
+        p = s['geom'].centroid().asPoint()
+        src = s.get('crs')
+        if src is not None and src.isValid() and src != dst:
+            p = QgsCoordinateTransform(src, dst, QgsProject.instance()).transform(p)
+        return p.x(), p.y()
 
     # ------------------------------------------------------------------ selection
     def _refresh_list(self):

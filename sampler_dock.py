@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 # Created by Miguel Alexandre da Cunha
 
+import copy
 import os
 import re
 import math
@@ -10,13 +11,13 @@ from datetime import datetime, date
 from functools import partial
 
 from qgis.PyQt import sip
-from qgis.PyQt.QtCore import QDate, QDateTime, Qt, QTimer, QSize, QMetaType, QPointF, QRectF, pyqtSignal
+from qgis.PyQt.QtCore import QDate, QDateTime, Qt, QTimer, QMetaType, QPointF, QRectF, pyqtSignal
 from qgis.PyQt.QtWidgets import (
     QApplication, QDockWidget, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QLabel, QComboBox, QPushButton, QGroupBox,
     QSpinBox, QTextEdit, QFrame, QFileDialog,
     QMessageBox, QSizePolicy, QSpacerItem, QScrollArea, QDialog,
-    QInputDialog, QLineEdit, QRadioButton, QCheckBox, QTableWidget,
+    QLineEdit, QRadioButton, QCheckBox, QTableWidget,
     QTableWidgetItem, QHeaderView,
     QTabWidget, QListWidget, QListWidgetItem, QAbstractItemView, QSplitter,
     QStackedWidget, QStyle
@@ -28,18 +29,18 @@ from qgis.PyQt.QtGui import (
 
 from qgis.core import (
     QgsVectorLayer, QgsField, QgsFeature,
-    QgsProject, QgsWkbTypes, QgsVectorFileWriter,
+    QgsProject, QgsVectorFileWriter,
     QgsCoordinateTransformContext,
     QgsCategorizedSymbolRenderer, QgsRendererCategory, QgsFillSymbol, QgsMarkerSymbol,
     QgsSingleSymbolRenderer, QgsEditorWidgetSetup,
     QgsGeometry, QgsFeatureRequest, QgsMapLayer, QgsCoordinateReferenceSystem,
     QgsCoordinateTransform, QgsExpression, QgsDataSourceUri,
-    QgsVectorDataProvider, QgsPointXY, QgsRectangle, QgsSettings, Qgis
+    QgsPointXY, QgsRectangle, QgsSettings, Qgis
 )
 from qgis.gui import QgsMapTool, QgsRubberBand
 
 from .db_manager import DBManager, sanitize_text
-from .db_config  import BIOMAS, CLASSES_POR_BIOMA, API_PROJECTS
+from .db_config  import BIOMAS, CLASSES_POR_BIOMA, API_PROJECTS, VALIDACAO_ESCALA
 try:
     from .db_config import API_ADMINS
 except ImportError:
@@ -50,12 +51,13 @@ from .api_endpoint import (ApiEndpointDialog, ApiEndpointWidget, apply_saved_end
                            save_endpoint)
 from .bdc_images  import (load_tile_images, remove_images, IMAGE_YEARS, LAYER_PROP as IMAGES_PROP, DATE_PROP,
                           best_aligned_composites, load_tile_composites)
-from . import terraclass
+from . import bdc_auth, terraclass, workers
 from .prodes_masks import (fetch_tile_mask, write_mask, style_mask, add_above_images,
                            remove_masks, MASK_PROP, MASK_VERSION)
 from .class_manager_dialog import ClassManagerDialog
 from .connect_nav import ConnectNav
 from .time_series import TimeSeriesPanel
+from .validation_tab import ValidationPanel
 from .local_store import (
     WorkPackage, py_value, CAMPOS_API,
     LYR_CELULAS, LYR_TILE, LYR_AMOSTRAS, LYR_PONTOS, LYR_MASCARA,
@@ -86,10 +88,10 @@ BDC_ALBERS = ('+proj=aea +lat_0=-12 +lon_0=-54 +lat_1=-2 +lat_2=-22 +x_0=5000000
 
 # drawing modes: radio label and tipo_geom value sent to the API
 DRAW_MODES = {'point': 'ponto', 'square': 'quadrado', 'polygon': 'poligono'}
-DEFAULT_DRAW_MODES = ('square', 'polygon')     # PostgreSQL projects and local GeoPackage
+DEFAULT_DRAW_MODES = ('square', 'polygon')     # PostgreSQL projects
 
 # main tabs of the dock
-TAB_COLETA, TAB_IMAGENS, TAB_SERIE = 0, 1, 2  # Coleta | Connect | Série temporal
+TAB_COLETA, TAB_IMAGENS, TAB_SERIE, TAB_VALIDACAO = 0, 1, 2, 3  # Coleta | Connect | Série temporal | Validação
 
 def _detect_dark_theme():
     try:
@@ -666,6 +668,7 @@ class SamplerDock(QDockWidget):
         self.canvas = iface.mapCanvas()
 
         self.user_info    = None
+        self._session     = None   # 'coleta' or 'validacao' while logged in
         self.biome        = None
         self.project_type = None
         self.is_auditor   = False
@@ -681,7 +684,6 @@ class SamplerDock(QDockWidget):
         self.is_admin     = False
         self.max_scale    = 10000
         self._enforcing_scale = False
-        self._is_local_geopackage = False
         self._logging_out = False  # guards against re-entrant logout
 
         self.tile_layer   = None
@@ -711,13 +713,17 @@ class SamplerDock(QDockWidget):
         self._api_samples_cache = None
         self._api_samples_cache_t = 0.0
         self._api_last_error = None
+        self._api_samples_last = None   # (key, data): shown while a new query runs
+        self._api_samples_job = None
         self._session_pw = None  # (salt, hash) of the login password, memory only
         self._vs_package_to_open = None
+        self._val_masks = {}   # {tile: mask features} of the validation session
 
         self._refresh_timer = QTimer()
         self._refresh_timer.setInterval(30000)
         self._refresh_timer.timeout.connect(self._auto_refresh)
 
+        bdc_auth.load()   # BIG/BDC token and time limits of the remote images
         self.db = DBManager()
         self._plugin_dir = os.path.dirname(os.path.abspath(__file__))
 
@@ -744,6 +750,7 @@ class SamplerDock(QDockWidget):
             pass
         try:
             self.ts_panel.unload()
+            self.val_panel.unload()
         except (AttributeError, RuntimeError):
             pass
         try:
@@ -752,6 +759,7 @@ class SamplerDock(QDockWidget):
             pass
         self._vs_cleanup_terraclass()
         self.connect_nav.unload()
+        workers.shutdown()
 
     @staticmethod
     def _safe_set_enabled(widget, enabled):
@@ -781,19 +789,19 @@ class SamplerDock(QDockWidget):
         return VS_LAYER_CELLS, VS_LAYER_TILE
 
     def _is_api_project(self):
-        """Project served by the API + SQLite package (not a local GeoPackage)."""
-        return self._api_cfg() is not None and not self._is_local_geopackage
+        """Project served by the API + SQLite package (not PostgreSQL/WFS)."""
+        return self._api_cfg() is not None
 
     def _draw_modes(self):
         cfg = self._api_cfg()
         if self._in_disciplina():
             return ('point',)
-        return tuple(cfg['modos']) if cfg and not self._is_local_geopackage else DEFAULT_DRAW_MODES
+        return tuple(cfg['modos']) if cfg else DEFAULT_DRAW_MODES
 
     def _has_disciplina(self):
         """The logged user may use the "Modo disciplina/doutorado" (API_PROJECTS[...]['disciplina'])."""
         cfg = self._api_cfg()
-        if not cfg or self._is_local_geopackage or self.audit_mode or not self.user_info:
+        if not cfg or self.audit_mode or not self.user_info:
             return False
         return self.user_info.get('username') in (cfg.get('disciplina') or {}).get('usuarios', ())
 
@@ -842,9 +850,14 @@ class SamplerDock(QDockWidget):
     def _vs_backend(self):
         return self.vs_api if self._is_api_project() else self.db
 
-    def _request_login(self):
+    def _request_login(self, kind='coleta'):
+        """Login of a collection ('coleta') or validation ('validacao') session."""
         self._api_confirmed = False
         pg_ok, err = self.db.test_connection()
+        if not pg_ok and kind == 'validacao':
+            QMessageBox.warning(self, 'Validação', 'A validação usa as camadas do banco de dados, que não '
+                                                   f'respondeu:\n{err}')
+            return
         if not pg_ok:
             api_ok, api_err = self.vs_api.ping()
             if not api_ok:
@@ -856,7 +869,6 @@ class SamplerDock(QDockWidget):
             if not api_ok:
                 self._log(f'Sem conexão: {err}')
                 self._log(f'API: {api_err}')
-                self._log('Use "Abrir GeoPackage" para trabalhar offline.')
                 return
             self._log('PostgreSQL indisponível. Usando a API.')
         else:
@@ -865,7 +877,8 @@ class SamplerDock(QDockWidget):
             except Exception as e:
                 self._log(f'Aviso: {e}')
 
-        dlg = LoginDialog(self.db, parent=self, api_only=not pg_ok, vs_api=self.vs_api)
+        dlg = LoginDialog(self.db, parent=self, api_only=not pg_ok, vs_api=self.vs_api,
+                          subtitle='Validação' if kind == 'validacao' else 'Coleta de Amostras')
         if not dlg.exec():
             return
 
@@ -882,7 +895,10 @@ class SamplerDock(QDockWidget):
         self.is_admin     = self.user_info.get('is_admin', False)
         self.is_auditor   = self.user_info.get('is_auditor', False)
         self.audit_mode   = bool(dlg.audit_mode and self.is_auditor)
-        self._is_local_geopackage = False
+        self._session     = kind
+        if kind == 'validacao':
+            self._on_validation_started()
+            return
         if self._is_api_project():
             self.max_scale = self._api_max_scale()
         else:
@@ -905,20 +921,22 @@ class SamplerDock(QDockWidget):
         self.lbl_biome_val.setText(f"{self.biome} - {self.project_type}" if self.project_type else self.biome)
         self.btn_session.setText('Sair')
         self.btn_session.setStyleSheet(_pill(C_ROSE))
+        self._session = 'coleta'
+        self.main_tabs.setTabVisible(TAB_VALIDACAO, False)   # validation has its own login
+        tool = getattr(self.plugin, 'tool', None)
+        if tool is not None:
+            self.canvas.setMapTool(tool)                     # back from a validation session
 
-        self.btn_geopackage.setVisible(False)
         self.btn_open_pacote.setVisible(False)
         # Pantanal VS hides "Atualizar mapa"; "Atualizar mapa"
         # (reload from PostgreSQL) means nothing for any API project
         eh_vs = self._is_vs_project()
         self.btn_ref.setVisible(not eh_vs and not self._is_api_project())
-        self.btn_export_gpkg.setVisible(False)
-        self.btn_wfs.setVisible(False)
 
-        if not self._is_local_geopackage and username != 'local' and not self._is_api_project():
+        if not self._is_api_project():
             self.db.ensure_user_biome(username, self.biome)
 
-        if self._is_local_geopackage or self._is_api_project():
+        if self._is_api_project():
             self.classes = list(CLASSES_POR_BIOMA.get((self.biome, self.project_type), []))
         else:
             self.classes = self.db.get_custom_classes(self.biome, self.project_type, username)
@@ -926,7 +944,7 @@ class SamplerDock(QDockWidget):
         self.classes_prodes = list(self.classes)
 
         self.counts = {c[0]: 0 for c in self.classes}
-        is_admin = self.user_info.get('is_admin', False) and not self._is_local_geopackage
+        is_admin = self.user_info.get('is_admin', False)
         self.btn_manage_users.setVisible(is_admin)
         # class list: administrators and auditors, in every project (API or PostgreSQL)
         self._can_manage_prodes = self._can_manage_classes()
@@ -956,7 +974,7 @@ class SamplerDock(QDockWidget):
 
         self._safe_set_enabled(self.spin, is_admin)
 
-        if not (self.is_auditor and not self._is_local_geopackage):
+        if not self.is_auditor:
             self.audit_mode = False
 
         self._populate_combo()
@@ -975,13 +993,11 @@ class SamplerDock(QDockWidget):
         self.chk_disciplina.setEnabled(True)
         self.btn_export_disc.setVisible(False)
         # "Connect" and "Série temporal" tabs: API projects only
-        self.connect_nav.set_enabled(self._is_api_project())
-        self.main_tabs.setTabEnabled(TAB_IMAGENS, self._is_api_project())
-        self.main_tabs.setTabEnabled(TAB_SERIE, self._is_api_project())
+        self._show_tool_tabs(self._is_api_project())
 
         self._apply_draw_modes(self._draw_modes())
         # Pantanal VS no longer uses the window size (polygons only)
-        self._set_size_row_visible(not eh_vs or self._is_local_geopackage)
+        self._set_size_row_visible(not eh_vs)
 
         if self._is_api_project() and self._vs_package_to_open is not None:
             # work package opened from disk: nothing is downloaded from the API
@@ -1009,18 +1025,17 @@ class SamplerDock(QDockWidget):
             if not self.user_info:
                 return
 
-        if self.is_auditor and not self._is_local_geopackage:
+        if self.is_auditor:
             self._populate_audit_filters()
 
         self._rebuild_counters_grid()
 
-        if not self._is_local_geopackage and not self._is_api_project():
+        if not self._is_api_project():
             filter_by_user = not self.is_auditor
             layer, err = self.db.get_postgis_layer(self.biome, self.project_type, username,
                                                 filter_by_user=filter_by_user)
             if err:
                 self._log(err)
-                self._log('Use "Abrir GeoPackage" para continuar offline.')
                 return
             layer.setName(f'{self.project_type} {self.biome} [{username}]')
             self.layer    = layer
@@ -1041,11 +1056,9 @@ class SamplerDock(QDockWidget):
             self._connect_commit_signals(self.layer)
         self._refresh_timer.start()
         self._log(f'Sessão iniciada: {nome} · {self.biome} · {self.project_type}')
-        self.btn_wfs.setVisible(False)
-        self.btn_export_gpkg.setVisible(False)
 
-        self.session_totals_tabs.setTabVisible(1, not self._is_local_geopackage)
-        if self.is_auditor and not self._is_local_geopackage:
+        self.session_totals_tabs.setTabVisible(1, True)
+        if self.is_auditor:
             self.session_totals_tabs.setTabVisible(2, True)
             self._populate_audit_filters()
             self._refresh_audit_stats()
@@ -1054,6 +1067,7 @@ class SamplerDock(QDockWidget):
 
         self._refresh_statistics()
         self._populate_stats_combos()
+        self.val_panel.session_changed()
 
     def _logout(self):
         if self._logging_out:
@@ -1062,11 +1076,15 @@ class SamplerDock(QDockWidget):
         try:
             self._refresh_timer.stop()
             self._connect_commit_signals(self.layer, connect=False)
-            self._vs_remove_work_layers()  # sample layers, cells, tile and images
-            self.connect_nav.set_enabled(False)
-            self.main_tabs.setCurrentIndex(TAB_COLETA)
-            self.main_tabs.setTabEnabled(TAB_IMAGENS, False)
-            self.main_tabs.setTabEnabled(TAB_SERIE, False)
+            validacao = self._session == 'validacao'
+            self._session = None
+            self.val_panel.close_points()
+            self._vs_remove_work_layers()  # sample layers, cells, tile, images and masks
+            self._val_masks = {}
+            self._show_tool_tabs(False)
+            self.main_tabs.setTabVisible(TAB_COLETA, True)
+            self.main_tabs.setTabVisible(TAB_VALIDACAO, True)
+            self.main_tabs.setCurrentIndex(TAB_VALIDACAO if validacao else TAB_COLETA)
             self.ts_panel.clear()
             self.analysis_date = None
             self.canvas.refresh()
@@ -1080,7 +1098,6 @@ class SamplerDock(QDockWidget):
             self.classes      = []
             self.is_admin     = False
             self.max_scale    = 10000
-            self._is_local_geopackage = False
             self.pantanal_vs_current_tile = None
             self.pantanal_vs_locked_cells = []
             self.pantanal_vs_locked_cell_geoms = []
@@ -1101,13 +1118,10 @@ class SamplerDock(QDockWidget):
             self.lbl_biome_val.setText('—')
             self.btn_session.setText('Entrar')
             self.btn_session.setStyleSheet(_pill(C_STEEL))
-            self.btn_geopackage.setVisible(True)
             self.btn_open_pacote.setVisible(True)
             self._session_pw = None
             self._vs_package_to_open = None
             self.btn_ref.setVisible(False)
-            self.btn_wfs.setVisible(False)
-            self.btn_export_gpkg.setVisible(False)
             self.btn_reclass.setVisible(False)
             self.btn_manage_users.setVisible(False)
             self.btn_manage_classes.setVisible(False)
@@ -1127,6 +1141,7 @@ class SamplerDock(QDockWidget):
             self.lbl_grade_info.setText('Nenhuma célula selecionada')
             self.session_totals_tabs.setTabVisible(1, False)
             self.session_totals_tabs.setTabVisible(2, False)
+            self.val_panel.session_changed()
         finally:
             self._logging_out = False
 
@@ -1161,7 +1176,7 @@ class SamplerDock(QDockWidget):
             self._refresh_statistics()
 
     def _on_session_btn(self):
-        if self._is_local_geopackage or (self.user_info is not None):
+        if self.user_info is not None:
             if QMessageBox.question(
                 self, 'Sample Design', 'Encerrar sessão?',
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
@@ -2078,9 +2093,8 @@ class SamplerDock(QDockWidget):
         else:
             years, ref = IMAGE_YEARS, (7, 28)
         anos = ', '.join(str(y) for y in years)
-        self._log(f'Carregando imagens BDC do tile {tile} ({ref[1]:02d}/{ref[0]:02d} de {anos})...')
+        self._log(f'Carregando imagens BDC do tile {tile} ({ref[1]:02d}/{ref[0]:02d} de {anos})')
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        QApplication.processEvents()
         try:
             _group, subgroups = load_tile_images(tile, log=self._log, years=years, ref=ref)
             com_imagem = [g for g in subgroups if g.findLayers()]
@@ -2100,9 +2114,8 @@ class SamplerDock(QDockWidget):
         """
         years, month = tuple(cfg['anos_imagens']), cfg.get('mes_imagens', 7)
         self._log(f'Carregando imagens BDC do tile {tile}: julho de '
-                  f'{", ".join(str(y) for y in years)}, menor cobertura de nuvem...')
+                  f'{", ".join(str(y) for y in years)}, menor cobertura de nuvem')
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        QApplication.processEvents()
         try:
             picks = best_aligned_composites(tile, years, month)
             _group, subgroups = load_tile_composites(tile, picks, log=self._log, month=month)
@@ -2206,14 +2219,18 @@ class SamplerDock(QDockWidget):
             layers = []
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             try:
+                avisos = []
+                faltam = {y: terraclass.tile_file(wp.path, y) for y in years
+                          if not os.path.exists(terraclass.tile_file(wp.path, y))}
+                _ok, errs = workers.run_wait({y: (terraclass.download_tile, y, tile_geom.asWkt(), p, avisos.append)
+                                              for y, p in faltam.items()})
+                for msg in avisos:
+                    self._log(msg)
                 for year in years:
                     path = terraclass.tile_file(wp.path, year)
-                    if not os.path.exists(path):
-                        try:
-                            terraclass.download_tile(year, tile_geom.asWkt(), path, log=self._log)
-                        except Exception as e:
-                            self._log(f'Aviso: TerraClass {year} não pôde ser baixado ({e}).')
-                            continue
+                    if year in errs:
+                        self._log(f'Aviso: TerraClass {year} não pôde ser baixado ({errs[year]}).')
+                        continue
                     lyr = terraclass.raster_layer(path, year)
                     if lyr is not None:
                         layers.append(lyr)
@@ -2300,7 +2317,7 @@ class SamplerDock(QDockWidget):
         edit = QLineEdit(sugestao)
         edit.setObjectName('edit_pacote')
         edit.setMinimumHeight(32)
-        btn_browse = QPushButton('Procurar...')
+        btn_browse = QPushButton('Procurar')
         btn_browse.setStyleSheet(_BTN_ACT)
         row.addWidget(edit, 1)
         row.addWidget(btn_browse)
@@ -2400,7 +2417,7 @@ class SamplerDock(QDockWidget):
         try:
             wp = WorkPackage(path)
             meta = {
-                'versao_plugin': '0.76',
+                'versao_plugin': '0.80',
                 'api_url': self.vs_api.client.base_url,
                 'username': username,
                 'nome_completo': self.user_info.get('nome_completo') or username,
@@ -2519,7 +2536,7 @@ class SamplerDock(QDockWidget):
                 pontos_antigos = tmp_pt.featureCount() if tmp_pt is not None else 0
 
         self._apply_style()
-        self._configure_layer_visibility(self.is_admin and not self._is_local_geopackage)
+        self._configure_layer_visibility(self.is_admin)
         if novo_am:
             QgsProject.instance().addMapLayer(lyr_am, False)
             QgsProject.instance().layerTreeRoot().insertLayer(0, lyr_am)
@@ -2610,8 +2627,8 @@ class SamplerDock(QDockWidget):
 
         g1 = QGroupBox('Informações sobre o Pacote de Trabalho')
         l1 = QHBoxLayout(g1)
-        btn_dots = QPushButton('...')
-        btn_dots.setFixedWidth(30)
+        btn_dots = QPushButton('Procurar')
+        btn_dots.setStyleSheet(_BTN_ACT)
         edit_path = QLineEdit(registry_latest() or '')
         edit_path.setObjectName('edit_pacote_abrir')
         l1.addWidget(btn_dots)
@@ -2639,7 +2656,7 @@ class SamplerDock(QDockWidget):
         def escolher():
             ini = edit_path.text().strip() or default_dir()
             caminho, _ = QFileDialog.getOpenFileName(
-                dlg, 'Abrir Pacote de Trabalho', ini,
+                dlg, 'Abrir workspace', ini,
                 'Pacote de Trabalho (*.gpkg *.sqlite);;Todos os arquivos (*.*)')
             if caminho:
                 edit_path.setText(caminho)
@@ -2723,7 +2740,6 @@ class SamplerDock(QDockWidget):
         self.is_admin = self.user_info['is_admin']
         self.is_auditor = self.user_info['is_auditor']
         self.audit_mode = meta.get('fase') == 'auditoria'
-        self._is_local_geopackage = False
         self.max_scale = self._api_max_scale()
         self._vs_package_to_open = resultado['wp']
         self._on_session_started()
@@ -3571,21 +3587,57 @@ class SamplerDock(QDockWidget):
         now = time.time()
         if self._api_samples_cache is not None and now - self._api_samples_cache_t < 60:
             return self._api_samples_cache
-        if not force and not self._vs_stats_visible():
-            return self._api_samples_cache or []
+        key = (self.vs_api.client.base_url, self.biome, self.project_type)
+        last = self._api_samples_last[1] if self._api_samples_last and self._api_samples_last[0] == key else []
+        if not force:
+            # the totals are updated when the answer arrives; the panel never waits for it
+            if self._vs_stats_visible():
+                self._vs_query_samples(key)
+            return last
         try:
             data = self.vs_api.sample_properties(fields=self.vs_api.STATS_FIELDS)
         except ApiError as e:
-            if str(e) != self._api_last_error:
-                self._log(f'API: {e}')
-                self._api_last_error = str(e)
+            self._vs_samples_error(e)
             return []
+        return self._vs_keep_samples(key, data)
+
+    def _vs_samples_error(self, e):
+        if str(e) != self._api_last_error:
+            self._log(f'API: {e}')
+            self._api_last_error = str(e)
+
+    def _vs_keep_samples(self, key, data):
         self._api_last_error = None
-        biome_s = sanitize_text(self.biome) if self.biome else None
+        biome_s = sanitize_text(key[1]) if key[1] else None
         data = [p for p in data if biome_s is None or p.get('biome') == biome_s]
         self._api_samples_cache = data
-        self._api_samples_cache_t = now
+        self._api_samples_cache_t = time.time()
+        self._api_samples_last = (key, data)
         return data
+
+    def _vs_query_samples(self, key):
+        """Totals query in the background, with its own API connection."""
+        if self._api_samples_job is not None and self._api_samples_job.running():
+            return
+        api = copy.copy(self.vs_api)
+        api.client = self.vs_api.client.clone()
+
+        def fim(results, errors):
+            api.client.close()
+            if not self.user_info or key != (self.vs_api.client.base_url, self.biome, self.project_type):
+                return          # logged out or another project meanwhile
+            if 0 in errors:
+                # tries again in one minute, not at every refresh
+                self._vs_samples_error(errors[0])
+                last = self._api_samples_last
+                self._api_samples_cache = last[1] if last and last[0] == key else []
+                self._api_samples_cache_t = time.time()
+                return
+            self._vs_keep_samples(key, results[0])
+            self._populate_stats_combos()
+            self._refresh_statistics()
+        self._api_samples_job = workers.Job(
+            {0: (api.sample_properties, None, api.STATS_FIELDS)}, on_done=fim)
 
     def _get_contagem(self, biome, project_type, username=None, tile=None,
                       ecoregion=None, all_interpreters=False, force=False):
@@ -3884,13 +3936,8 @@ class SamplerDock(QDockWidget):
         self.btn_session = QPushButton('Entrar'); self.btn_session.setMinimumHeight(30); self.btn_session.setStyleSheet(_pill(C_STEEL)); self.btn_session.clicked.connect(self._on_session_btn)
         gs.addWidget(self.btn_session)
 
-        self.btn_geopackage = QPushButton('Abrir GeoPackage')
-        self.btn_geopackage.setMinimumHeight(30)
-        self.btn_geopackage.setStyleSheet(_BTN_ACT)
-        self.btn_geopackage.clicked.connect(self._open_geopackage)
-        gs.addWidget(self.btn_geopackage)
 
-        self.btn_open_pacote = QPushButton('Abrir Pacote de Trabalho')
+        self.btn_open_pacote = QPushButton('Abrir workspace')
         self.btn_open_pacote.setMinimumHeight(30)
         self.btn_open_pacote.setStyleSheet(_BTN_ACT)
         self.btn_open_pacote.clicked.connect(self._vs_open_package_dialog)
@@ -4285,17 +4332,7 @@ class SamplerDock(QDockWidget):
         self.btn_ref.clicked.connect(self._manual_refresh)
         lay.addWidget(self.btn_ref)
 
-        self.btn_export_gpkg = QPushButton('Exportar')
-        self.btn_export_gpkg.setStyleSheet(_BTN_ACT)
-        self.btn_export_gpkg.clicked.connect(self._export_to_gpkg)
-        self.btn_export_gpkg.setVisible(False)
-        lay.addWidget(self.btn_export_gpkg)
 
-        self.btn_wfs = QPushButton('Exportar para WFS')
-        self.btn_wfs.setStyleSheet(_BTN_ACT)
-        self.btn_wfs.clicked.connect(self._export_to_wfs)
-        self.btn_wfs.setVisible(False)
-        lay.addWidget(self.btn_wfs)
 
         self._sep(lay)
 
@@ -4341,8 +4378,15 @@ class SamplerDock(QDockWidget):
         self.main_tabs.addTab(scroll, 'Coleta')
         self.main_tabs.addTab(_tab_scroll(tab_img), 'Connect')
         self.main_tabs.addTab(_tab_scroll(self.ts_panel), 'Série temporal')
-        self.main_tabs.setTabEnabled(TAB_IMAGENS, False)
-        self.main_tabs.setTabEnabled(TAB_SERIE, False)
+        # validation of the map: its own login, separate from the collection
+        self.val_panel = ValidationPanel(self.iface, self, {
+            'btn': _BTN_ACT, 'primary': _pill(C_STEEL), 'danger': _pill(C_ROSE), 'text': C_TEXT, 'muted': C_MUTED, 'border': C_BORDER,
+            'surface': C_SURFACE, 'header': C_HEADER, 'accent': C_LINK})
+        self.val_panel.setObjectName('tabValidacao')
+        self.val_panel.setStyleSheet(f'QWidget#tabValidacao {{ background:{C_BG}; }} QCheckBox {{ color:{C_TEXT}; }} '
+                                     f'QLabel {{ color:{C_TEXT}; }}')
+        self.main_tabs.addTab(_tab_scroll(self.val_panel), 'Validação')
+        self._show_tool_tabs(False)
         self.setWidget(self.main_tabs)
         self.setMinimumWidth(300)  # replaced in _fit_min_width by what the content needs
         self.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetClosable | QDockWidget.DockWidgetFeature.DockWidgetMovable)
@@ -4352,6 +4396,17 @@ class SamplerDock(QDockWidget):
     def showEvent(self, event):
         super().showEvent(event)
         QTimer.singleShot(0, self._fit_min_width)
+        QTimer.singleShot(0, lambda: self._on_scale_changed(self.canvas.scale()))
+
+    def uses_sampler_tool(self):
+        """The map tool of the plugin draws samples: not during a validation session."""
+        return self._session != 'validacao'
+
+    def _show_tool_tabs(self, visible):
+        """Connect and Série temporal: shown only while they have something to show."""
+        self.connect_nav.set_enabled(visible)
+        for tab in (TAB_IMAGENS, TAB_SERIE):
+            self.main_tabs.setTabVisible(tab, visible)
 
     def _fit_min_width(self):
         """
@@ -4422,12 +4477,122 @@ class SamplerDock(QDockWidget):
 
     def _toggle_images_tab(self):
         """F9: Connect tab <-> Coleta tab."""
-        if not self.main_tabs.isTabEnabled(TAB_IMAGENS):
+        if not self.main_tabs.isTabVisible(TAB_IMAGENS):
             return
-        self.main_tabs.setCurrentIndex(TAB_COLETA if self.main_tabs.currentIndex() == TAB_IMAGENS
-                                       else TAB_IMAGENS)
+        home = TAB_VALIDACAO if self._session == 'validacao' else TAB_COLETA
+        self.main_tabs.setCurrentIndex(home if self.main_tabs.currentIndex() == TAB_IMAGENS else TAB_IMAGENS)
         if self.isHidden():
             self.show()
+
+    # ═══════════════════════════════════════════════════════════════
+    # "Validação" tab: what it uses of the session
+    # ═══════════════════════════════════════════════════════════════
+    def _on_validation_started(self):
+        """Validation session: only the "Validação" tab, scale fixed at 1:VALIDACAO_ESCALA."""
+        if self._is_api_project():
+            self.classes = list(CLASSES_POR_BIOMA.get((self.biome, self.project_type), []))
+            self.vs_api.set_project(self._api_cfg())     # reference masks come from the API
+        else:
+            self.classes = self.db.get_custom_classes(self.biome, self.project_type, self.user_info['username'])
+        self.main_tabs.setTabVisible(TAB_COLETA, False)
+        self.main_tabs.setCurrentIndex(TAB_VALIDACAO)
+        self.iface.actionPan().trigger()        # no sample is drawn during the validation
+        nome = self.user_info.get('nome_completo', self.user_info['username'])
+        fase = ' · auditoria' if self.audit_mode else ''
+        self._log(f'Validação iniciada: {nome} · {self.biome} · {self.project_type}{fase}')
+        self.val_panel.session_changed()
+        self._on_scale_changed(self.canvas.scale())
+
+    def validation_session(self):
+        """(user name, "biome - project", audit) of the validation session, or None."""
+        if self._session != 'validacao':
+            return None
+        nome = self.user_info.get('nome_completo') or self.user_info['username']
+        return nome, f'{self.biome} - {self.project_type}', self.audit_mode
+
+    def validation_login(self):
+        self._request_login('validacao')
+
+    def validation_logout(self):
+        if QMessageBox.question(self, 'Validação', 'Encerrar a sessão de validação?',
+                                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+                                ) == QMessageBox.StandardButton.Yes:
+            self._logout()
+
+    def validation_user(self):
+        return (self.user_info or {}).get('username') or ''
+
+    def validation_admin(self):
+        return bool(self.is_admin)
+
+    def validation_tables(self):
+        """Validation layers of the project that the logged user may see, with their tasks."""
+        return workers.call_wait(self.db.validation_tables, self.biome, self.project_type, self.is_admin)
+
+    def validation_task(self, layer, action):
+        """Takes, finishes or frees a validation layer (DBManager.validation_task); returns its task."""
+        return workers.call_wait(self.db.validation_task, self.biome, self.project_type, layer,
+                                 self.validation_user(), action)
+
+    def validation_classes(self):
+        return [(label, color) for _, label, color in self.classes]
+
+    def validation_tile_shown(self):
+        """Tile of the BDC images in the map ('' when there are none)."""
+        for node in QgsProject.instance().layerTreeRoot().findLayers():
+            lyr = node.layer()
+            if lyr is not None and lyr.customProperty(IMAGES_PROP) is not None:
+                return str(lyr.customProperty(IMAGES_PROP))
+        return ''
+
+    def validation_load_images(self, tile):
+        """Images of the tile chosen as in the collection of the project, and its reference masks."""
+        self._show_tool_tabs(True)
+        self._vs_load_images(tile)
+        self._validation_masks(tile)
+
+    def validation_closed(self):
+        """Points closed: their images, masks and series leave the map."""
+        self._vs_remove_images()
+        remove_masks()
+        self.ts_panel.clear()
+        self._show_tool_tabs(False)
+
+    def _validation_masks(self, tile):
+        """Reference masks of the project clipped to the tile, in a memory layer above the images."""
+        remove_masks()
+        cfg = (self._api_cfg() or {}).get('mascara')
+        if not cfg:
+            return
+        try:
+            feats = self._val_masks.get(tile)
+            if feats is None:
+                wkt = workers.call_wait(self.vs_api.get_tile_boundary, tile)
+                geom = QgsGeometry.fromWkt(wkt) if wkt else None
+                if geom is None or geom.isEmpty():
+                    self._log(f'Máscaras não carregadas: o tile {tile} não está na API.')
+                    return
+                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+                try:
+                    feats = fetch_tile_mask(geom, cfg['ano'], cfg['camadas'], log=self._log,
+                                            client=self.vs_api.client)
+                finally:
+                    QApplication.restoreOverrideCursor()
+                self._val_masks[tile] = feats
+            lyr = QgsVectorLayer('MultiPolygon?crs=EPSG:4326&field=origem:string(40)&field=ano:integer'
+                                 '&field=classe:string(60)', 'Máscaras de referência', 'memory')
+            lyr.setCustomProperty('skipMemoryLayersCheck', 1)
+            write_mask(lyr, feats)
+            style_mask(lyr, cfg.get('cores') or {o: '#FFFF00' for _s, o, _y in cfg['camadas']})
+            add_above_images(lyr, IMAGES_PROP)
+        except Exception as e:
+            self._log(f'Aviso: não foi possível carregar as máscaras de referência ({e}).')
+
+    def validation_series(self, sample):
+        self._update_viewed_date()
+        self._show_tool_tabs(True)
+        self.main_tabs.setCurrentIndex(TAB_SERIE)
+        self.ts_panel.load([sample])
 
     # ═══════════════════════════════════════════════════════════════
     # Analysis date, workspace, classes and time series (API projects)
@@ -4549,7 +4714,7 @@ class SamplerDock(QDockWidget):
         self._populate_combo()
         self._rebuild_counters_grid()
         self._apply_style()
-        self._configure_layer_visibility(self.is_admin and not self._is_local_geopackage)
+        self._configure_layer_visibility(self.is_admin)
         if self.user_info:
             self._sync_counts(self.user_info['username'])
 
@@ -4770,7 +4935,7 @@ class SamplerDock(QDockWidget):
         recognised by the profile of his access key ('admin' = administrators and
         auditors), even when he did not enter in audit mode.
         """
-        if self._is_local_geopackage or not self.user_info:
+        if not self.user_info:
             return False
         if self.is_admin or self.is_auditor:
             return True
@@ -4903,111 +5068,6 @@ class SamplerDock(QDockWidget):
         self.canvas.setMapTool(self.rotate_tool)
         self._log('Rotação ativada: arraste sobre a seleção para girar.')
 
-    def _find_layer_by_keyword(self, gpkg_path, keyword):
-        root = QgsVectorLayer(gpkg_path, '', 'ogr')
-        for sl in root.dataProvider().subLayers():
-            name = sl.split('!!::!!')[1]
-            if keyword.lower() in name.lower():
-                return QgsVectorLayer(f"{gpkg_path}|layername={name}", name, 'ogr')
-        return None
-
-    def _open_geopackage(self):
-        path, _ = QFileDialog.getOpenFileName(self, 'Abrir GeoPackage', '', 'GeoPackage (*.gpkg)')
-        if not path:
-            return
-        analyst, ok = QInputDialog.getText(self, 'Analista', 'Nome do analista:')
-        if not ok or not analyst.strip():
-            return
-        analyst = analyst.strip()
-
-        biome, ok = QInputDialog.getItem(self, 'Bioma', 'Selecione o bioma:', list(BIOMAS.keys()), 0, False)
-        if not ok:
-            return
-
-        projetos_disponiveis = []
-        for (b, p) in CLASSES_POR_BIOMA.keys():
-            if b == biome:
-                projetos_disponiveis.append(p)
-        if not projetos_disponiveis:
-            QMessageBox.critical(self, 'Erro', f'Nenhum projeto disponível para o bioma "{biome}".')
-            return
-
-        project_type, ok = QInputDialog.getItem(self, 'Projeto', 'Selecione o projeto:', projetos_disponiveis, 0, False)
-        if not ok:
-            return
-
-        sample_layer = self._find_layer_by_keyword(path, 'amostras')
-        if not sample_layer or not sample_layer.isValid():
-            QMessageBox.critical(self, 'Erro', 'Não foi possível encontrar a camada de amostras no GeoPackage.')
-            return
-
-        self.tile_layer = self._find_layer_by_keyword(path, 'tile')
-        self.subregion_layer = self._find_layer_by_keyword(path, 'subregio')
-
-        if not self.tile_layer:
-            self._log('Aviso: camada de tiles não encontrada.')
-        if not self.subregion_layer:
-            self._log('Aviso: camada de subregiões não encontrada.')
-
-        pr = sample_layer.dataProvider()
-        fields = sample_layer.fields()
-        if fields.indexOf('analyst') == -1:
-            pr.addAttributes([QgsField('analyst', QMetaType.Type.QString, 'string', 100)])
-            sample_layer.updateFields()
-        if fields.indexOf('biome') == -1:
-            pr.addAttributes([QgsField('biome', QMetaType.Type.QString, 'string', 50)])
-            sample_layer.updateFields()
-
-        if self._layer_ok(self.layer):
-            self._connect_commit_signals(self.layer, connect=False)
-            QgsProject.instance().removeMapLayer(self.layer)
-        self.layer = sample_layer
-        self.layer_id = sample_layer.id()
-        self._is_local_geopackage = True
-        self.user_info = {'username': analyst, 'nome_completo': analyst}
-        self.biome = biome
-        self.project_type = project_type
-        self.is_auditor = False
-        self.audit_mode = False
-        self.classes = list(CLASSES_POR_BIOMA.get((biome, project_type), []))
-        self.counts = {c[0]: 0 for c in self.classes}
-        self.is_admin = False
-        self.max_scale = 10000
-        self.spin_max_scale.setVisible(True)
-        self.lbl_scale.setText('Escala máx.:')
-        self.lbl_scale.setMinimumWidth(75)
-        self.lbl_scale.setStyleSheet(f'color:{C_TEXT}; font-size:8pt; font-weight:400; background:transparent;')
-        self.lbl_suffix.setVisible(True)
-        self._safe_set_enabled(self.spin, False)
-        self._safe_set_enabled(self.spin_max_scale, False)
-        self.spin_max_scale.setValue(self.max_scale)
-        self.lbl_user.setText(analyst)
-        self.lbl_biome_val.setText(f"{biome} - {project_type}")
-        self.btn_session.setText('Fechar GeoPackage')
-        self.btn_session.setStyleSheet(_pill(C_ROSE))
-        self.btn_geopackage.setVisible(False)
-        self.btn_ref.setVisible(False)
-        self.btn_manage_users.setVisible(False)
-        self.btn_wfs.setVisible(True)
-        self.btn_export_gpkg.setVisible(False)
-        self.btn_reclass.setVisible(False)
-        self._populate_combo()
-        self._rebuild_counters_grid()
-        self._apply_style()
-        self._configure_layer_visibility(False)
-        QgsProject.instance().addMapLayer(self.layer, False)
-        QgsProject.instance().layerTreeRoot().insertLayer(0, self.layer)
-        self._connect_commit_signals(self.layer)
-
-        self.session_totals_tabs.setTabVisible(1, self._get_prodes_totals_layer() is not None)
-        self.session_totals_tabs.setTabVisible(2, False)
-        self._refresh_filtros()
-        self._sync_counts(analyst)
-        self._populate_stats_combos()
-        self._refresh_statistics()
-        self._refresh_timer.start()
-        self._log(f'GeoPackage aberto: {path} — {analyst} · {biome} · {project_type}')
-
     def _configure_layer_visibility(self, is_admin):
         always_hidden = {'área', 'ações'}
         if is_admin:
@@ -5028,17 +5088,23 @@ class SamplerDock(QDockWidget):
             if idx_audit >= 0:
                 layer.setEditorWidgetSetup(idx_audit, QgsEditorWidgetSetup('ValueMap', {'map': options}))
 
+    def _scale_floor(self):
+        """Largest zoom allowed now (1:x); 0 = free (panel closed, nobody logged in or administrator)."""
+        if self.isHidden() or self._session is None:
+            return 0
+        if self._session == 'validacao':
+            return VALIDACAO_ESCALA
+        if self.pantanal_vs_locked_cells or not self.is_admin:
+            return self.max_scale
+        return 0
+
     def _on_scale_changed(self, scale):
-        if self.pantanal_vs_locked_cells:
-            if not self._enforcing_scale and scale < self.max_scale:
-                self._enforcing_scale = True
-                self.canvas.zoomScale(self.max_scale)
-                self._enforcing_scale = False
-            return
-        if not self.is_admin and not self._enforcing_scale:
-            if scale < self.max_scale:
-                self._enforcing_scale = True
-                self.canvas.zoomScale(self.max_scale)
+        floor = self._scale_floor()
+        if floor and scale < floor - 0.5 and not self._enforcing_scale:
+            self._enforcing_scale = True
+            try:
+                self.canvas.zoomScale(floor)
+            finally:
                 self._enforcing_scale = False
 
     def _api_scale_key(self):
@@ -5059,8 +5125,7 @@ class SamplerDock(QDockWidget):
             self.lbl_suffix.setText(f'(1:{value:,})'.replace(',', '.'))
             if self.is_admin and self.spin_max_scale.isEnabled():
                 QgsSettings().setValue(self._api_scale_key(), int(value))
-        elif (not self._is_local_geopackage and self.user_info
-                and self.user_info.get('username') != 'local'):
+        elif self.user_info:
             self.db.set_biome_config(self.biome, value)
 
     def _reclass_audit(self):
@@ -5119,11 +5184,7 @@ class SamplerDock(QDockWidget):
             if self._is_api_project():
                 self._vs_flag_altered_in_changes(layer, changes)
             layer.dataProvider().changeAttributeValues(changes)
-            if self._is_local_geopackage:
-                layer.updateExtents()
-                self.canvas.refreshAllLayers()
-            else:
-                layer.triggerRepaint()
+            layer.triggerRepaint()
             if self._is_api_project():
                 layer.removeSelection()
 
@@ -5136,7 +5197,7 @@ class SamplerDock(QDockWidget):
         self._refresh_statistics()
 
     def _manage_users(self):
-        if not self.is_admin or self._is_local_geopackage:
+        if not self.is_admin:
             return
         users = self.db.get_active_users()
         dlg = QDialog(self)
@@ -5328,7 +5389,7 @@ class SamplerDock(QDockWidget):
         prev_tile = self.combo_tile.currentText() if self.combo_tile.count() > 0 else 'Todos'
         prev_eco  = self.combo_eco.currentData() if self.combo_eco.count() > 0 else None
 
-        if self._is_local_geopackage or self._is_api_project():
+        if self._is_api_project():
             self.combo_tile.blockSignals(True)
             self.combo_eco.blockSignals(True)
             self.combo_tile.clear()
@@ -5359,7 +5420,7 @@ class SamplerDock(QDockWidget):
             self._update_filtered_count()
             return
 
-        if not self.user_info or self.user_info['username'] == 'local':
+        if not self.user_info:
             return
         tiles, ecos_sanitized = self.db.get_tiles_ecorregioes(self.biome, self.project_type, self.user_info['username'])
         self.combo_tile.blockSignals(True)
@@ -5387,7 +5448,7 @@ class SamplerDock(QDockWidget):
         tile = self.combo_tile.currentText() if self.combo_tile.count() > 0 else 'Todos'
         eco = self.combo_eco.currentData() if self.combo_eco.count() > 0 else None
 
-        if self._is_local_geopackage or self._is_api_project():
+        if self._is_api_project():
             layer = self.layer
             if layer.fields().indexOf('label') == -1:
                 self._log("Campo 'label' não encontrado.")
@@ -5407,7 +5468,7 @@ class SamplerDock(QDockWidget):
                         counts[code] += 1
             rows = [(code, n) for code, n in counts.items() if n > 0]
         else:
-            if not self.user_info or self.user_info['username'] == 'local':
+            if not self.user_info:
                 return
             rows = self._get_contagem(self.biome, self.project_type, self.user_info['username'],
                                       tile=tile if tile != 'Todos' else None,
@@ -5489,10 +5550,12 @@ class SamplerDock(QDockWidget):
         return layer
 
     def _auto_refresh(self):
+        if workers.waiting() or not self.isVisible():
+            return      # a package is being opened, or the panel is closed
         if self._is_api_project():
             for layer in self._sample_layers():
                 layer.triggerRepaint()
-        elif not self._is_local_geopackage:
+        else:
             layer = self._get_layer()
             if self._layer_ok(layer):
                 layer.dataProvider().reloadData()
@@ -5500,6 +5563,7 @@ class SamplerDock(QDockWidget):
         self._refresh_statistics()
 
     def _manual_refresh(self):
+        self._api_samples_cache = None
         self._auto_refresh()
         self._refresh_filtros()
         self._log('Mapa atualizado.')
@@ -5522,8 +5586,8 @@ class SamplerDock(QDockWidget):
         return tile, ecoregion
 
     def save_sample(self, geom):
-        if not self.user_info:
-            self._log('Faça login primeiro.')
+        if self._session != 'coleta':
+            self._log('Entre na aba Coleta para coletar amostras.')
             return False
         mode = self.get_draw_mode()
         if self._is_api_project() and mode != 'square':
@@ -5570,8 +5634,7 @@ class SamplerDock(QDockWidget):
         prodes_str = f"{year-1}-{year}"
         auditor_name = username if self.audit_mode else None
 
-        if (not self._is_local_geopackage and not self._is_api_project()
-                and username != 'local' and self.biome):
+        if not self._is_api_project():
             canvas_crs = self.canvas.mapSettings().destinationCrs()
             srid = canvas_crs.postgisSrid()
             if not srid or srid == 0:
@@ -5613,41 +5676,12 @@ class SamplerDock(QDockWidget):
             fn = [f.name() for f in layer.fields()]
             feat = QgsFeature(layer.fields())
             feat.setGeometry(geom)
-            a = {}
-            today = QDate.currentDate()
-            if self._is_api_project():
-                a = {k: v for k, v in self._vs_sample_attrs(geom, code, area, px, username, mode).items()
-                     if k in fn}
-            elif self._is_local_geopackage:
-                tile, eco = self._local_intersect(geom)
-                if 'tile' in fn and tile:
-                    a['tile'] = tile
-                if 'ecoregion' in fn and eco:
-                    a['ecoregion'] = eco
-            if not self._is_api_project():
-                if 'label' in fn:
-                    a['label'] = code
-                if 'analyst' in fn:
-                    a['analyst'] = username
-                if 'biome' in fn:
-                    a['biome'] = sanitize_text(self.biome) if self.biome else ''
-                if 'date' in fn:
-                    a['date'] = today
-                if 'prodes' in fn:
-                    a['prodes'] = prodes_str
-                if 'area_m2' in fn:
-                    a['area_m2'] = area
-                if 'px_size' in fn:
-                    a['px_size'] = int(PIXEL_SIZE_M)
-                if 'window_px' in fn:
-                    a['window_px'] = px
-                if 'audit' in fn and auditor_name:
-                    a['audit'] = auditor_name
+            a = {k: v for k, v in self._vs_sample_attrs(geom, code, area, px, username, mode).items() if k in fn}
             for k, v in a.items():
                 feat.setAttribute(k, v)
             ok, added = layer.dataProvider().addFeatures([feat])
             if not ok:
-                self._log('Erro ao salvar (local).')
+                self._log('Erro ao salvar no pacote.')
                 return False
             fid_saved = added[0].id() if added else None
             self._undo_stack.append({
@@ -5658,7 +5692,7 @@ class SamplerDock(QDockWidget):
             self._redo_stack.clear()
             layer.updateExtents()
             self.canvas.refreshAllLayers()
-            self._sync_counts(username)   # recounts from the layer (local GeoPackage / VS package)
+            self._sync_counts(username)   # recounts from the layer
 
         self._update_counters()
         self._refresh_filtros()
@@ -5679,11 +5713,10 @@ class SamplerDock(QDockWidget):
             self._log('Nada para desfazer.')
             return
         entry = self._undo_stack.pop()
-        username = self.user_info['username'] if self.user_info else 'local'
-        is_admin = getattr(self, 'is_admin', False) and not self._is_local_geopackage
+        username = self.user_info['username']
+        is_admin = self.is_admin
 
-        if (not self._is_local_geopackage and not self._is_api_project()
-                and username != 'local' and self.biome and 'fid' in entry):
+        if not self._is_api_project() and 'fid' in entry:
             ok, err = self.db.delete_feature(self.biome, self.project_type, entry['fid'], username, is_admin)
             if not ok:
                 self._log(f'Erro: {err}')
@@ -5719,11 +5752,10 @@ class SamplerDock(QDockWidget):
             self._log('Nada para refazer.')
             return
         entry = self._redo_stack.pop()
-        username = self.user_info['username'] if self.user_info else 'local'
-        is_admin = getattr(self, 'is_admin', False) and not self._is_local_geopackage
+        username = self.user_info['username']
+        is_admin = self.is_admin
 
-        if (not self._is_local_geopackage and not self._is_api_project()
-                and username != 'local' and self.biome):
+        if not self._is_api_project():
             prodes_str = f"{datetime.now().year-1}-{datetime.now().year}"
             fid, err = self.db.insert_feature(
                 self.biome, self.project_type, username,
@@ -5748,24 +5780,9 @@ class SamplerDock(QDockWidget):
                 fn = set(layer.fields().names())
                 feat = QgsFeature(layer.fields())
                 feat.setGeometry(geom)
-                a = {}
-                if self._is_api_project():
-                    a = {k: v for k, v in self._vs_sample_attrs(
-                        geom, entry['code'], entry['area'], entry['px'], username,
-                        entry.get('mode')).items() if k in fn}
-                else:
-                    if self._is_local_geopackage:
-                        tile, eco = self._local_intersect(geom)
-                        if 'tile' in fn:
-                            a['tile'] = tile
-                        if 'ecoregion' in fn:
-                            a['ecoregion'] = eco
-                    if 'label' in fn:
-                        a['label'] = entry['code']
-                    if 'analyst' in fn:
-                        a['analyst'] = username
-                    if 'biome' in fn:
-                        a['biome'] = sanitize_text(self.biome) if self.biome else ''
+                a = {k: v for k, v in self._vs_sample_attrs(
+                    geom, entry['code'], entry['area'], entry['px'], username,
+                    entry.get('mode')).items() if k in fn}
                 for k, v in a.items():
                     feat.setAttribute(k, v)
                 ok, added = layer.dataProvider().addFeatures([feat])
@@ -5811,12 +5828,6 @@ class SamplerDock(QDockWidget):
         l.setStyleSheet(f'color:{C_TEXT}; font-size:8pt;')
         return l
 
-    def _get_prodes_totals_layer(self):
-        for lyr in QgsProject.instance().mapLayersByName('prodes_amz_2026'):
-            if isinstance(lyr, QgsVectorLayer) and lyr.isValid():
-                return lyr
-        return None
-
     def _on_stats_analyst_changed(self, index=None):
         analyst = self.stats_analyst_combo.currentText() if self.stats_analyst_combo.count() > 0 else 'Todos'
         analyst_filter = None if analyst == 'Todos' else analyst
@@ -5824,9 +5835,6 @@ class SamplerDock(QDockWidget):
         self._refresh_statistics()
 
     def _populate_stats_combos(self, analyst_filter=None):
-        if self._is_local_geopackage:
-            self._populate_stats_combos_local(analyst_filter)
-            return
         if not self.user_info:
             return
         if self._is_api_project():
@@ -5877,29 +5885,6 @@ class SamplerDock(QDockWidget):
         except Exception as e:
             self._log(f'Erro ao carregar os totais: {e}')
 
-    def _populate_stats_combos_local(self, analyst_filter=None):
-        layer = self._get_prodes_totals_layer()
-        self.session_totals_tabs.setTabVisible(1, layer is not None)
-        if layer is None:
-            return
-        fields = layer.fields().names()
-        tiles, ecos, analysts = set(), set(), set()
-        for feat in layer.getFeatures():
-            a = feat['analyst'] if 'analyst' in fields else None
-            if a:
-                analysts.add(str(a))
-            if analyst_filter and str(a) != analyst_filter:
-                continue
-            if 'tile' in fields:
-                t = feat['tile']
-                if t:
-                    tiles.add(str(t))
-            if 'ecoregion' in fields:
-                e = feat['ecoregion']
-                if e:
-                    ecos.add(str(e))
-        self._fill_stats_combos(sorted(tiles), sorted(ecos), sorted(analysts))
-
     def _render_stats_grid(self, counts):
         _clear_layout(self.stats_grid_layout)
         color_map = {code: color for code, _, color in self.classes}
@@ -5924,9 +5909,6 @@ class SamplerDock(QDockWidget):
 
     def _refresh_statistics(self):
         if not hasattr(self, 'stats_grid_layout') or self.stats_grid_layout is None:
-            return
-        if self._is_local_geopackage:
-            self._refresh_statistics_local()
             return
         if not self.user_info:
             return
@@ -5956,36 +5938,9 @@ class SamplerDock(QDockWidget):
 
         self._render_stats_grid(rows)
 
-        if self.is_auditor and not self._is_local_geopackage:
+        if self.is_auditor:
             self._refresh_audit_stats()
             self._populate_audit_filters()
-
-    def _refresh_statistics_local(self):
-        layer = self._get_prodes_totals_layer()
-        if layer is None:
-            return
-        fields = [f.name() for f in layer.fields()]
-
-        tile = self.stats_tile_combo.currentText() if self.stats_tile_combo.count() > 0 else 'Todos'
-        eco = self.stats_eco_combo.currentData() if self.stats_eco_combo.count() > 0 else None
-        analyst = self.stats_analyst_combo.currentText() if self.stats_analyst_combo.count() > 0 else 'Todos'
-        tile = None if tile == 'Todos' else tile
-        analyst = None if analyst == 'Todos' else analyst
-
-        counts = {}
-        for feat in layer.getFeatures():
-            if tile is not None and 'tile' in fields and str(feat['tile']) != tile:
-                continue
-            if eco is not None and 'ecoregion' in fields and str(feat['ecoregion']) != eco:
-                continue
-            if analyst is not None and 'analyst' in fields and str(feat['analyst']) != analyst:
-                continue
-            code = feat['label'] if 'label' in fields else None
-            if code is None:
-                continue
-            counts[code] = counts.get(code, 0) + 1
-
-        self._render_stats_grid(list(counts.items()))
 
     def _on_audit_analyst_changed(self, index):
         analyst = self.audit_analyst_combo.currentText()
@@ -5996,7 +5951,7 @@ class SamplerDock(QDockWidget):
 
     def _populate_audit_filters(self, analyst_filter=None):
         """Fills the Auditoria tab filters, optionally restricted to one analyst."""
-        if not self.is_auditor or self._is_local_geopackage or not self.biome:
+        if not self.is_auditor or not self.biome:
             return
         if self._is_api_project():
             self._populate_audit_filters_api(analyst_filter)
@@ -6053,7 +6008,7 @@ class SamplerDock(QDockWidget):
 
     def _refresh_audit_stats(self):
         """Agreement/disagreement totals of the Auditoria tab for the current filters."""
-        if not self.is_auditor or self._is_local_geopackage or not self.biome:
+        if not self.is_auditor or not self.biome:
             return
 
         analyst = self.audit_analyst_combo.currentText()
@@ -6132,172 +6087,8 @@ class SamplerDock(QDockWidget):
         except Exception as e:
             self._log(f'Erro ao carregar as estatísticas de auditoria: {e}')
 
-    def _export_to_gpkg(self):
-        if not self._layer_ok(self.layer):
-            QMessageBox.warning(self, 'GeoPackage', 'Nenhuma camada de amostras ativa.')
-            return
-        path, _ = QFileDialog.getSaveFileName(
-            self, 'Salvar camada como GeoPackage', '',
-            'GeoPackage (*.gpkg)'
-        )
-        if not path:
-            return
-        if not path.endswith('.gpkg'):
-            path += '.gpkg'
-        options = QgsVectorFileWriter.SaveVectorOptions()
-        options.driverName = 'GPKG'
-        options.fileEncoding = 'UTF-8'
-        options.layerName = self.layer.name()
-        error = QgsVectorFileWriter.writeAsVectorFormatV3(
-            self.layer,
-            path,
-            QgsCoordinateTransformContext(),
-            options
-        )
-        if error[0] == QgsVectorFileWriter.NoError:
-            self._log(f'Camada exportada para {path}')
-            QMessageBox.information(self, 'Sucesso', f'GeoPackage salvo em:\n{path}')
-        else:
-            self._log(f'Erro na exportação: {error}')
-            QMessageBox.critical(self, 'Erro', f'Falha ao exportar:\n{error}')
-
-    def _export_to_wfs(self):
-        if not self._is_local_geopackage:
-            QMessageBox.warning(self, 'WFS', 'Esta função só está disponível no modo GeoPackage.')
-            return
-
-        layers = [l for l in QgsProject.instance().mapLayers().values() if l.type() == Qgis.LayerType.Vector]
-        if not layers:
-            QMessageBox.critical(self, 'WFS', 'Nenhuma camada vetorial carregada.')
-            return
-
-        dlg = QDialog(self)
-        dlg.setWindowTitle('Exportar para WFS')
-        dlg.setMinimumWidth(450)
-        layout = QVBoxLayout(dlg)
-
-        layout.addWidget(QLabel('Camada WFS de destino:'))
-        wfs_row = QHBoxLayout()
-        self.wfs_combo = QComboBox()
-        for l in layers:
-            self.wfs_combo.addItem(l.name(), l.id())
-        wfs_row.addWidget(self.wfs_combo)
-        layout.addLayout(wfs_row)
-
-        layout.addWidget(QLabel('Camada de entrada:'))
-        entry_row = QHBoxLayout()
-        self.entry_combo = QComboBox()
-        for l in layers:
-            self.entry_combo.addItem(l.name(), l.id())
-        if self._layer_ok(self.layer) and self.layer.id() in [l.id() for l in layers]:
-            self.entry_combo.setCurrentIndex(self.entry_combo.findData(self.layer.id()))
-        entry_row.addWidget(self.entry_combo)
-        layout.addLayout(entry_row)
-
-        layout.addWidget(QLabel('Tile:'))
-        edit_tile = QLineEdit()
-        layout.addWidget(edit_tile)
-
-        btn_box = QHBoxLayout()
-        btn_ok = QPushButton('Executar')
-        btn_cancel = QPushButton('Cancelar')
-        btn_box.addWidget(btn_ok)
-        btn_box.addWidget(btn_cancel)
-        layout.addLayout(btn_box)
-
-        def run_export():
-            wfs_id = self.wfs_combo.currentData()
-            wfs_layer = QgsProject.instance().mapLayer(wfs_id) if wfs_id else None
-            if not self._layer_ok(wfs_layer):
-                QMessageBox.critical(dlg, 'Erro', 'Selecione uma camada WFS válida.')
-                return
-
-            entry_id = self.entry_combo.currentData()
-            entry_layer = QgsProject.instance().mapLayer(entry_id) if entry_id else None
-            if not self._layer_ok(entry_layer):
-                QMessageBox.critical(dlg, 'Erro', 'Selecione uma camada de entrada válida.')
-                return
-
-            tile = edit_tile.text().strip()
-            if not tile:
-                QMessageBox.critical(dlg, 'Erro', 'Informe o tile.')
-                return
-
-            dlg.accept()
-
-            if not wfs_layer.dataProvider().capabilities() & QgsVectorDataProvider.EditingCapabilities:
-                QMessageBox.critical(self, 'Erro', 'A camada WFS não suporta edição (WFS-T).')
-                return
-
-            wfs_layer.reload()
-
-            tile_idx = entry_layer.fields().indexOf('tile')
-            if tile_idx == -1:
-                QMessageBox.critical(self, 'Erro', 'A camada de entrada não possui campo "tile".')
-                return
-
-            entry_feats = [f for f in entry_layer.getFeatures() if str(f.attribute(tile_idx)) == tile]
-            if not entry_feats:
-                QMessageBox.information(self, 'WFS', f'Nenhuma feição com tile="{tile}" encontrada na entrada.')
-                return
-
-            TOLERANCE = 6
-            existing_keys = set()
-            for f in wfs_layer.getFeatures():
-                geom = f.geometry()
-                if geom and not geom.isEmpty():
-                    centroid = geom.centroid().asPoint()
-                    existing_keys.add((round(centroid.x(), TOLERANCE), round(centroid.y(), TOLERANCE)))
-
-            sent_keys = set()
-            new_feats = []
-            empty_skipped = 0
-            duplicate_skipped = 0
-
-            for feat in entry_feats:
-                geom = feat.geometry()
-                if geom is None or geom.isEmpty():
-                    empty_skipped += 1
-                    continue
-                centroid = geom.centroid().asPoint()
-                key = (round(centroid.x(), TOLERANCE), round(centroid.y(), TOLERANCE))
-
-                if key in existing_keys or key in sent_keys:
-                    duplicate_skipped += 1
-                    continue
-
-                sent_keys.add(key)
-
-                new_feat = QgsFeature(wfs_layer.fields())
-                new_feat.setGeometry(geom)
-                for field in wfs_layer.fields():
-                    fname = field.name()
-                    idx = entry_layer.fields().indexOf(fname)
-                    if idx >= 0:
-                        val = feat.attribute(idx)
-                        if val is not None:
-                            new_feat.setAttribute(fname, val)
-                new_feats.append(new_feat)
-
-            if not new_feats:
-                QMessageBox.information(self, 'WFS', f'{len(new_feats)} feições inseridas.\n{duplicate_skipped} duplicadas ignoradas.\n{empty_skipped} geometrias vazias ignoradas.')
-                return
-
-            wfs_layer.startEditing()
-            success = wfs_layer.dataProvider().addFeatures(new_feats)
-            if success:
-                wfs_layer.commitChanges()
-                QMessageBox.information(self, 'Sucesso', f'{len(new_feats)} feições inseridas com sucesso.\n{duplicate_skipped} duplicadas ignoradas.\n{empty_skipped} geometrias vazias ignoradas.')
-            else:
-                wfs_layer.rollBack()
-                errors = wfs_layer.dataProvider().errors()
-                QMessageBox.critical(self, 'Erro', f'Falha ao adicionar feições:\n{errors}')
-
-        btn_ok.clicked.connect(run_export)
-        btn_cancel.clicked.connect(dlg.reject)
-        dlg.exec()
-
     def closeEvent(self, event):
         self._refresh_timer.stop()
         self._vs_cleanup_terraclass()
         super().closeEvent(event)
+        self.plugin.deactivate_tool()   # the map goes back to the normal tools and free zoom

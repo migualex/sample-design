@@ -12,3 +12,6 @@ DB_USER_PASS = ''
 
 PTN_DB = {'host': '', 'port': 5432, 'dbname': 'vs_pantanal',
           'admin_user': '', 'admin_pass': '', 'user_user': '', 'user_pass': ''}
+
+# personal access token of the BIG/BDC platform: https://data.inpe.br/docs/autenticacao/
+BDC_TOKEN = ''

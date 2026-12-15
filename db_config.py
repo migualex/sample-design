@@ -149,6 +149,14 @@ PROJETOS_POR_BIOMA = {
     'Pantanal': ['Prodes', 'Vegetação Secundária'],
 }
 
+# "Validação" tab: point tables with "valida" in the name that belong to each project. Each
+# entry is a schema (all its tables) or "schema.prefix" (only the tables starting with prefix).
+VALIDACAO_CAMADAS = {
+    ('Amazônia', 'Prodes'): ('amzonia', 'public.amz_valida'),
+    ('Amazônia', 'Não Floresta'): ('amzonia_nf',),
+}
+VALIDACAO_ESCALA = 10000   # fixed scale (1:x) of the validation
+
 
 # ─────────────────────────────────────────────────────────────────────
 # pygeoapi (OGC API Features) - projects that work through the API and a

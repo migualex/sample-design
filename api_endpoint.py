@@ -19,6 +19,7 @@ from qgis.PyQt.QtWidgets import (
 )
 from qgis.core import QgsSettings
 
+from . import workers
 from .api_local import ApiClient
 
 try:
@@ -128,7 +129,7 @@ def validar_url(url):
     if u.scheme == 'http' and not _host_local(u.hostname):
         if _host_rede_interna(u.hostname):
             return url, None, ('HTTP não tem criptografia: use só na rede interna, para testes.')
-        return url, ('Use HTTPS (https://...). Com HTTP, a chave e as amostras trafegam sem criptografia.'), None
+        return url, ('Use um endereço que comece com https://. Com HTTP, a chave e as amostras trafegam sem criptografia.'), None
     return url, None, None
 
 
@@ -163,7 +164,7 @@ class ApiEndpointWidget(QWidget):
         self.edit_key.setObjectName('edit_api_chave')
         self.edit_key.setEchoMode(QLineEdit.EchoMode.Password)
         self.edit_key.setMinimumHeight(30)
-        self.edit_key.setPlaceholderText('chave fornecida pelo administrador (sd_...)')
+        self.edit_key.setPlaceholderText('chave fornecida pelo administrador (começa com sd_)')
         self.chk_show = QCheckBox('mostrar')
         self.chk_show.toggled.connect(lambda on: self.edit_key.setEchoMode(
             QLineEdit.EchoMode.Normal if on else QLineEdit.EchoMode.Password))
@@ -221,12 +222,11 @@ class ApiEndpointWidget(QWidget):
             return False, erro
         _, key = self.endpoint()
         self.combo_url.setCurrentText(url)
-        self._status('Conectando...')
+        self._status('Conectando')
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        QApplication.processEvents()
         try:
             client = ApiClient(base_url=url, api_key=key)
-            ok, msg = client.ping()
+            ok, msg = workers.call_wait(client.ping)
             client.close()
         finally:
             QApplication.restoreOverrideCursor()
