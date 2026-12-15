@@ -29,6 +29,15 @@ from .db_config import (
 
 # classes_custom.analyst value of the project-wide class list
 PROJECT_CLASSES_OWNER = '__projeto__'
+# the schema "prodes" holds the lists of every biome, so the project list is marked with the
+# biome and the project; the old unmarked list was saved by the Amazônia Prodes and is still
+# read (only) there, until the next save replaces it
+LEGACY_CLASSES_OWNER = {('Amazônia', 'Prodes'): PROJECT_CLASSES_OWNER}
+
+
+def project_classes_owner(biome, project_type):
+    """classes_custom.analyst value of the class list of one biome and project."""
+    return f'{PROJECT_CLASSES_OWNER}{biome}|{project_type}'
 
 
 def _hash_password(password: str) -> str:
@@ -1193,7 +1202,10 @@ class DBManager:
             """)
             conn.commit()
             # project-wide list (edited by admins/auditors) wins over a personal one
-            for owner in (PROJECT_CLASSES_OWNER, username):
+            owners = [project_classes_owner(biome, project_type)]
+            if (biome, project_type) in LEGACY_CLASSES_OWNER:
+                owners.append(LEGACY_CLASSES_OWNER[(biome, project_type)])
+            for owner in owners + [username]:
                 cur.execute(f"""
                     SELECT code, label, color
                     FROM {classes_schema}.classes_custom
@@ -1213,15 +1225,18 @@ class DBManager:
     def save_project_classes(self, biome, project_type, classes):
         """Project-wide class list (admins/auditors). Returns (ok, message)."""
         self.get_custom_classes(biome, project_type, PROJECT_CLASSES_OWNER)  # creates the table
-        return self.save_custom_classes(biome, project_type, PROJECT_CLASSES_OWNER, classes)
+        return self.save_custom_classes(biome, project_type, project_classes_owner(biome, project_type), classes,
+                                        replaces=LEGACY_CLASSES_OWNER.get((biome, project_type)))
 
-    def save_custom_classes(self, biome, project_type, username, classes):
+    def save_custom_classes(self, biome, project_type, username, classes, replaces=None):
+        """Replaces the list of `username` (and the old list `replaces`, if any), in one transaction."""
         config = self._get_config(biome, project_type)
         schema = config['schema']
         conn = self._project_admin_conn(biome, project_type)
         cur = conn.cursor()
         try:
-            cur.execute(f"DELETE FROM {schema}.classes_custom WHERE analyst=%s", (username,))
+            cur.execute(f"DELETE FROM {schema}.classes_custom WHERE analyst = ANY(%s)",
+                        ([username] + ([replaces] if replaces else []),))
             for ordem, (code, label, color) in enumerate(classes):
                 cur.execute(f"""
                     INSERT INTO {schema}.classes_custom

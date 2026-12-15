@@ -44,6 +44,7 @@ from qgis.core import (
 from qgis.gui import QgsVertexMarker
 
 from . import olofsson as olo
+from . import rds
 from . import workers
 from .db_config import VALIDACAO_ESCALA
 
@@ -193,7 +194,6 @@ class DesignDialog(QDialog):
             self.combo_type.addItem(n, k)
         if vtype:
             self.combo_type.setCurrentIndex(self.combo_type.findData(vtype))
-        self.combo_type.currentIndexChanged.connect(self._type_changed)
         self._type_chosen = bool(vtype)      # chosen by the user: the file name does not change it
         self.combo_type.activated.connect(lambda *_: setattr(self, '_type_chosen', True))
         form.addRow('Tipo de validação', self.combo_type)
@@ -206,14 +206,19 @@ class DesignDialog(QDialog):
         self.combo_field.activated.connect(lambda _=0: self._read_map())
         form.addRow('Campo da classe', self.combo_field)
         self.edit_mask, row = self._file_row(self._choose_mask, clear=True)
-        self.edit_mask.setToolTip('Opcional. Polígonos: só vale a área dentro deles. Raster (contra-máscara): '
-                                  'só vale onde o valor é diferente de 0.')
-        self.edit_mask.setPlaceholderText('opcional: só valida dentro desta área')
-        form.addRow('Contra-máscara', row)
+        self.edit_mask.setToolTip('Só na validação do PRODES, na estratificação: a área fora da máscara não entra '
+                                  'em Deforestation nem em Other Classes. Polígonos: vale a área dentro deles. '
+                                  'Raster (contra-máscara): vale onde o valor é diferente de 0.')
+        self.edit_mask.setPlaceholderText('opcional: estratifica só dentro desta área')
+        self._mask_label, self._mask_row = QLabel('Contra-máscara'), row
+        form.addRow(self._mask_label, row)
         self.edit_prodes, row = self._file_row(self._choose_prodes, clear=True)
         self.edit_prodes.setPlaceholderText('opcional: calcula a % de PRODES em cada polígono sorteado')
         if mode == 'amostra':
             form.addRow('PRODES de referência', row)
+
+        self.combo_type.currentIndexChanged.connect(self._type_changed)
+        self._show_mask()
 
         self.tbl_classes = QTableWidget(0, 4)
         self.tbl_classes.setHorizontalHeaderLabels(['Valor', 'Classe do mapa', 'Área (ha)', 'Classe na validação'])
@@ -385,7 +390,7 @@ class DesignDialog(QDialog):
         self.lbl.setText('Lendo o mapa')
         try:
             self.map = self._run(olo.open_map, self.paths(), self.combo_field.currentText() or None, self._tmp,
-                                 self.edit_mask.text() or None, self._progress)
+                                 self.mask(), self._progress)
         except Exception as e:
             self.tbl_classes.setRowCount(0)
             self.tbl_design.setRowCount(0)
@@ -396,9 +401,20 @@ class DesignDialog(QDialog):
         self._fill_classes()
 
     # ------------------------------------------------------------------ classes
+    def mask(self):
+        """The mask only enters the stratification of the PRODES validation, never the full map."""
+        return (self.edit_mask.text() or None) if self.vtype() == olo.DESMAT else None
+
+    def _show_mask(self):
+        for w in (self._mask_label, self._mask_row):
+            w.setVisible(self.vtype() == olo.DESMAT)
+
     def _type_changed(self):
         self._load_defaults()
-        if self.map is not None:
+        self._show_mask()
+        if self.map is not None and self.edit_mask.text():
+            self._read_map()          # the mask applies (PRODES) or not (full map): other areas
+        elif self.map is not None:
             self._fill_classes()
 
     def _load_defaults(self):
@@ -560,6 +576,7 @@ class DesignDialog(QDialog):
         end = _date_of(self.paths()[0])
         return {'tipo': self.vtype(), 'areas': self.areas(), 'mapa': [os.path.basename(p) for p in self.paths()],
                 'campo': self.map.field, 'grupos': {self.map.names[c]: v for c, v in g.items()},
+                'mascara': os.path.basename(self.mask()) if self.mask() else None,
                 'cores': colors, 'data_imagem': end.isoformat() if end else None}
 
     def _accept(self):
@@ -957,6 +974,7 @@ class ValidationPanel(QWidget):
         self.f_original = self.f_label = None
         self.current = -1            # row of the point shown
         self._label_buttons = {}
+        self._model_labels = []          # classes of the .rds model: labels chosen in a list
         self._shortcuts = []
         self._images_tried = set()
         self._boxes = {}             # {tile: (xmin, ymin, xmax, ymax)} of the points without tile
@@ -1103,6 +1121,23 @@ class ValidationPanel(QWidget):
             nav.addWidget(b)
         bl.addLayout(nav)
 
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        lb = QLabel('Modelo da classificação')
+        lb.setStyleSheet(f'color:{t["muted"]}; font-size:8pt;')
+        self.btn_model = button('Escolher .rds', self.choose_model,
+                                'Arquivo .rds do modelo usado na classificação (sits): as classes dele '
+                                'viram a lista de rótulos.')
+        self.btn_model_clear = button('Tirar', lambda: self.set_model(''), 'Volta aos botões de rótulo.')
+        row.addWidget(lb, 1)
+        row.addWidget(self.btn_model)
+        row.addWidget(self.btn_model_clear)
+        bl.addLayout(row)
+        self.lbl_model = QLabel('nenhum')
+        self.lbl_model.setStyleSheet(f'color:{t["text"]}; font-size:8pt;')
+        self.lbl_model.setWordWrap(True)
+        bl.addWidget(self.lbl_model)
+
         self.lbl_point = QLabel('')
         self.lbl_point.setWordWrap(True)
         self.lbl_point.setStyleSheet(f'color:{t["text"]}; font-size:9.5pt; font-weight:700;')
@@ -1110,6 +1145,13 @@ class ValidationPanel(QWidget):
         self.labels_box = QVBoxLayout()
         self.labels_box.setSpacing(4)
         bl.addLayout(self.labels_box)
+        self.combo_label = QComboBox()
+        self.combo_label.setPlaceholderText('Escolha o rótulo')
+        self.combo_label.setMinimumHeight(28)
+        self.combo_label.setMaxVisibleItems(20)
+        self.combo_label.activated.connect(lambda i: self.assign(self.combo_label.itemData(i) or ''))
+        self.combo_label.setVisible(False)
+        bl.addWidget(self.combo_label)
         row = QHBoxLayout()
         row.setSpacing(6)
         self.btn_clear = button('Limpar rótulo', lambda: self.assign(''), 'O ponto volta a ficar pendente.')
@@ -1151,8 +1193,20 @@ class ValidationPanel(QWidget):
             s.setParent(None)
             s.deleteLater()
         self._label_buttons, self._shortcuts = {}, []
+        listed = bool(self._model_labels)
+        self.combo_label.setVisible(listed)
+        self.combo_label.clear()
         for i, c in enumerate(self.classes):
             key = str(i + 1) if i < 9 else ''
+            if key:
+                s = QShortcut(QKeySequence(key), self)
+                s.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+                s.activated.connect(lambda c=c: self.assign(c))
+                self._shortcuts.append(s)
+            if listed:
+                self.combo_label.addItem(f'{key}   {c.replace("_", " ")}' if key else f'     {c.replace("_", " ")}', c)
+                self.combo_label.setItemData(i, QColor(self.colors[c]), Qt.ItemDataRole.DecorationRole)
+                continue
             b = QPushButton(f'{key}   {c.replace("_", " ")}' if key else f'     {c.replace("_", " ")}')
             b.setCheckable(True)
             col = self.colors[c]
@@ -1165,10 +1219,6 @@ class ValidationPanel(QWidget):
             b.clicked.connect(lambda _=False, c=c: self.assign(c))
             if key:
                 b.setToolTip(f'Tecla {key}')
-                s = QShortcut(QKeySequence(key), self)
-                s.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-                s.activated.connect(lambda c=c: self.assign(c))
-                self._shortcuts.append(s)
             self.labels_box.addWidget(b)
             self._label_buttons[c] = b
 
@@ -1407,17 +1457,65 @@ class ValidationPanel(QWidget):
                    [c for c in base if _norm(c) not in {_norm(x) for x in olo.DESMAT_CLASSES}]
         else:
             base = sorted(base)
+        self._model_labels = list(self.meta.get('classes_modelo') or [])
         if self.db is not None and self.db.options:
             # the column only accepts these values: any other label would be refused
             self.classes = list(self.db.options)
+            if self._model_labels:
+                model = {_norm(c) for c in self._model_labels}
+                self.classes = [c for c in self.classes if _norm(c) in model] or self.classes
+        elif self._model_labels:
+            known = {}
+            for c in self._model_labels + used:      # labels already given stay in the list
+                known.setdefault(_norm(c), c)
+            self.classes = list(known.values())
         else:
             known = {}
             for c in base + orig + used + list(self.meta.get('classes_extras') or []):
                 known.setdefault(_norm(c), c)        # "Other Classes" and "Other_Classes" once
             self.classes = list(known.values())
-        self.btn_class.setVisible(self.editable and not (self.db is not None and self.db.options))
+        self.btn_class.setVisible(self.editable and not self._model_labels
+                                  and not (self.db is not None and self.db.options))
+        m = self.meta.get('modelo') or ''
+        self.lbl_model.setText(os.path.basename(m) or 'nenhum')
+        self.lbl_model.setToolTip(m)
+        self.btn_model_clear.setVisible(bool(m))
         self._set_colors()
         self._build_labels()
+
+    def choose_model(self):
+        path, _ = QFileDialog.getOpenFileName(self, 'Modelo da classificação', QgsSettings().value(_S + 'modelo', '') or
+                                              QgsSettings().value(_S + 'pasta', '') or '', 'Modelo do R (*.rds)')
+        if path:
+            QgsSettings().setValue(_S + 'modelo', os.path.dirname(path))
+            self.set_model(path)
+
+    def set_model(self, path):
+        """Reads the classes of the .rds model ('' = back to the classes of the map)."""
+        if self.path is None:
+            return
+        labels = []
+        if path:
+            try:
+                labels = rds.labels(path)
+            except Exception as e:
+                QMessageBox.warning(self, 'Modelo', f'Não foi possível ler as classes de {os.path.basename(path)}: {e}')
+                return
+            if self.db is not None and self.db.options:
+                accepted = {_norm(c) for c in self.db.options}
+                out = [c for c in labels if _norm(c) not in accepted]
+                if len(out) == len(labels):
+                    QMessageBox.warning(self, 'Modelo', 'Nenhuma classe do modelo é aceita pela camada do banco.')
+                    return
+                if out:
+                    QMessageBox.information(self, 'Modelo', 'A camada do banco não aceita estas classes do modelo, '
+                                                            f'que ficam fora da lista: {", ".join(out)}.')
+        self.meta['modelo'], self.meta['classes_modelo'] = path or None, labels or None
+        self._save_meta()
+        self._set_classes(self.model.points)
+        self._show_current()
+        if path:
+            self.host._log(f'Rótulos do modelo {os.path.basename(path)}: {", ".join(labels)}')
 
     def _set_colors(self):
         proj = {_norm(n): c for n, c in self.host.validation_classes()}
@@ -1626,6 +1724,11 @@ class ValidationPanel(QWidget):
         for c, b in self._label_buttons.items():
             b.setChecked(p is not None and bool(p.label) and _norm(p.label) == _norm(c))
             b.setEnabled(self.editable)
+        if self._model_labels:
+            idx = next((i for i, c in enumerate(self.classes) if p is not None and p.label
+                        and _norm(p.label) == _norm(c)), -1)
+            self.combo_label.setCurrentIndex(idx)
+            self.combo_label.setEnabled(p is not None and self.editable)
         self.btn_clear.setEnabled(p is not None and bool(p.label) and self.editable)
 
     def _go_to_point(self):

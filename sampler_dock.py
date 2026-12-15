@@ -722,6 +722,8 @@ class SamplerDock(QDockWidget):
         self._refresh_timer = QTimer()
         self._refresh_timer.setInterval(30000)
         self._refresh_timer.timeout.connect(self._auto_refresh)
+        self._refresh_ticks = 0
+        self._syncing_classes = False
 
         bdc_auth.load()   # BIG/BDC token and time limits of the remote images
         self.db = DBManager()
@@ -2166,7 +2168,7 @@ class SamplerDock(QDockWidget):
                     return
                 QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
                 try:
-                    feats = fetch_tile_mask(tile_geom, cfg['ano'], cfg['camadas'], log=self._log,
+                    feats = fetch_tile_mask(tile_geom, cfg['ano'], cfg['camadas'], log=self._log, counter=cfg.get('contramascara'),
                                             client=self.vs_api.client)
                     n = write_mask(lyr, feats)
                 finally:
@@ -2175,7 +2177,8 @@ class SamplerDock(QDockWidget):
                              'mascara_em': now_iso()})
                 self._log(f'Máscaras de referência gravadas no pacote: {n} polígono(s).')
             lyr.setName('Máscaras de referência')
-            style_mask(lyr, cfg.get('cores') or {o: '#FFFF00' for _s, o, _y in cfg['camadas']})
+            style_mask(lyr, cfg.get('cores') or {o: '#FFFF00' for _s, o, _y in cfg['camadas']},
+                       hollow=bool(cfg.get('contramascara')))
             if novo:
                 add_above_images(lyr, IMAGES_PROP)
             else:
@@ -2289,7 +2292,8 @@ class SamplerDock(QDockWidget):
         existente = registry_find(username, tile_name, fase)
         sugestao = existente or os.path.join(default_dir(),
                                              suggested_filename(username, tile_name, fase,
-                                                                prodes=bool((self._api_cfg() or {}).get('ano_prodes'))))
+                                                                prodes=bool((self._api_cfg() or {}).get('ano_prodes')),
+                                                                nome=(self._api_cfg() or {}).get('pacote')))
 
         dlg = QDialog(parent)
         dlg.setWindowTitle('Pacote SQLite da tarefa')
@@ -2417,7 +2421,7 @@ class SamplerDock(QDockWidget):
         try:
             wp = WorkPackage(path)
             meta = {
-                'versao_plugin': '0.80',
+                'versao_plugin': '0.85',
                 'api_url': self.vs_api.client.base_url,
                 'username': username,
                 'nome_completo': self.user_info.get('nome_completo') or username,
@@ -4574,7 +4578,7 @@ class SamplerDock(QDockWidget):
                     return
                 QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
                 try:
-                    feats = fetch_tile_mask(geom, cfg['ano'], cfg['camadas'], log=self._log,
+                    feats = fetch_tile_mask(geom, cfg['ano'], cfg['camadas'], log=self._log, counter=cfg.get('contramascara'),
                                             client=self.vs_api.client)
                 finally:
                     QApplication.restoreOverrideCursor()
@@ -4583,7 +4587,8 @@ class SamplerDock(QDockWidget):
                                  '&field=classe:string(60)', 'Máscaras de referência', 'memory')
             lyr.setCustomProperty('skipMemoryLayersCheck', 1)
             write_mask(lyr, feats)
-            style_mask(lyr, cfg.get('cores') or {o: '#FFFF00' for _s, o, _y in cfg['camadas']})
+            style_mask(lyr, cfg.get('cores') or {o: '#FFFF00' for _s, o, _y in cfg['camadas']},
+                       hollow=bool(cfg.get('contramascara')))
             add_above_images(lyr, IMAGES_PROP)
         except Exception as e:
             self._log(f'Aviso: não foi possível carregar as máscaras de referência ({e}).')
@@ -5108,12 +5113,15 @@ class SamplerDock(QDockWidget):
                 self._enforcing_scale = False
 
     def _api_scale_key(self):
-        # v2: values saved before NF moved to 1:10.000 (1:50.000) are ignored
-        return f'SampleDesign/escala_max_v2/{self.biome}/{self.project_type}'
+        # v3: values saved before NF and Pantanal VS moved to 1:10.000 (1:50.000) are ignored
+        return f'SampleDesign/escala_max_v3/{self.biome}/{self.project_type}'
 
     def _api_max_scale(self):
-        """Max scale of an API project: the one set by ADM on this computer, else the default."""
+        """Max scale of an API project: always the project one for analysts; an administrator
+        may have set another on this computer."""
         default = self._api_cfg()['max_scale']
+        if not (self.user_info or {}).get('is_admin'):
+            return default
         try:
             return int(QgsSettings().value(self._api_scale_key(), default))
         except (TypeError, ValueError):
@@ -5552,6 +5560,9 @@ class SamplerDock(QDockWidget):
     def _auto_refresh(self):
         if workers.waiting() or not self.isVisible():
             return      # a package is being opened, or the panel is closed
+        self._refresh_ticks += 1
+        if self._refresh_ticks % 2 == 0:
+            self._sync_classes()
         if self._is_api_project():
             for layer in self._sample_layers():
                 layer.triggerRepaint()
@@ -5562,8 +5573,37 @@ class SamplerDock(QDockWidget):
                 layer.triggerRepaint()
         self._refresh_statistics()
 
+    def _sync_classes(self):
+        """
+        Project class list changed by an administrator or auditor reaches every user: read again
+        every minute during the collection and applied when it differs.
+        """
+        if self._session != 'coleta' or not self.user_info or self._syncing_classes:
+            return
+        self._syncing_classes = True
+        try:
+            if self._is_api_project():
+                new = workers.call_wait(self.vs_api.list_classes)
+            else:
+                new = workers.call_wait(self.db.get_custom_classes, self.biome, self.project_type,
+                                        self.user_info['username'])
+        except Exception:
+            return       # offline: the next check tries again
+        finally:
+            self._syncing_classes = False
+        new = [tuple(c) for c in new or []]
+        if not new or new == [tuple(c) for c in self.classes_prodes] or self._session != 'coleta':
+            return
+        code = self.combo.currentData()
+        self._set_classes(new, 'prodes')
+        i = self.combo.findData(code)
+        if i >= 0:
+            self.combo.setCurrentIndex(i)
+        self._log('A lista de classes do projeto foi atualizada por um administrador ou auditor.')
+
     def _manual_refresh(self):
         self._api_samples_cache = None
+        self._sync_classes()
         self._auto_refresh()
         self._refresh_filtros()
         self._log('Mapa atualizado.')

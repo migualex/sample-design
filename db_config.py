@@ -190,17 +190,34 @@ API_COLLECTIONS = {
 #   modos       drawing modes offered ('point', 'square', 'polygon')
 #   campos      extra sample fields of the samples collection
 #   max_scale   fixed maximum zoom (1:x)
+#   pacote      name of the package file: workspace_<pacote>_<tile>.gpkg
 #   imagens     'fixas' = July 28 of IMAGE_YEARS (bdc_images);
 #               'mes_menor_nuvem' = composites of mes_imagens in anos_imagens, same 16-day
 #               slot every year, the one with the lowest total cloud cover
 #   mascara     reference layers loaded with the images, clipped to the task tile:
 #               camadas = [(source, origem, filter_by_year)], where source is an API
 #               collection (e.g. 'nf_ref_supressao') or a TerraBrasilis WFS layer
-#               ('workspace:layer'); cores = outline colour per origem (no fill)
+#               ('workspace:layer'); cores = outline colour per origem (no fill);
+#               contramascara = origens of interest: the rest of the tile is covered
 API_PROJECTS = {
     ('Pantanal', 'Vegetação Secundária'): {
         'amostras': 'output', 'tarefas': 'ptn_tasks', 'tiles': 'tiles_ptn', 'classes': 'ptn_classes',
-        'modos': ('polygon',), 'campos': (), 'max_scale': 50000, 'imagens': 'fixas',
+        'modos': ('square', 'polygon'), 'campos': ('data_ref', 'tipo_geom'),
+        'max_scale': 10000, 'imagens': 'fixas',
+        'pacote': 'vs_pantanal',   # package file: workspace_vs_pantanal_<tile>.gpkg
+        # the samples are copied to biomas_amostras.veg_sec.vs_ptn_2024 (criar_banco_vs.py)
+        # visual reference only (outlines): PRODES Pantanal layers read from the TerraBrasilis WFS
+        'mascara': {'ano': 2024, 'camadas': [
+            ('prodes-pantanal-nb:hydrography', 'hidrografia_ptn', False),
+            ('prodes-pantanal-nb:accumulated_deforestation_2000', 'supressao_ptn', False),
+            ('prodes-pantanal-nb:yearly_deforestation', 'incremento_ptn', True),
+            ('prodes-pantanal-nb:residual', 'residuo_ptn', True),
+        ], 'cores': {'hidrografia_ptn': '#0070FF', 'supressao_ptn': '#FFFF00',
+                     'incremento_ptn': '#FF3030', 'residuo_ptn': '#FF00FF',
+                     'contramascara_tile': '0,0,0,155'},
+            # secondary vegetation is looked for inside the PRODES deforestation only: the rest
+            # of the tile is covered (black, alpha 155); the layers themselves are not drawn
+            'contramascara': ('supressao_ptn', 'incremento_ptn', 'residuo_ptn')},
     },
     ('Amazônia', 'Não Floresta'): {
         'amostras': 'nf_output', 'tarefas': 'nf_tasks', 'tiles': 'tiles_nf', 'classes': 'nf_classes',
