@@ -1,8 +1,7 @@
-<p align="center">
-  <img src="assets/wand.svg" alt="Sample Design" width="120"/>
-</p>
-
-<h1 align="center">Sample Design</h1>
+<h1 align="center">
+  <img src="assets/wand.svg" alt="" width="40" align="absmiddle"/>
+  Sample Design
+</h1>
 
 <p align="center">
   <img src="https://img.shields.io/badge/versão-0.85-F5A800" />
