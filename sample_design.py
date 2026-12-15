@@ -34,7 +34,8 @@ class SampleDesign:
         self.action.setToolTip('Ativar ferramenta de coleta de amostras')
         self.action.triggered.connect(self.toggle_tool)
 
-        self.iface.addPluginToMenu('&Sample Design', self.action)
+        # one entry straight in "Complementos" (no submenu with a single item)
+        self.iface.pluginMenu().addAction(self.action)
         self.iface.addToolBarIcon(self.action)
 
     def toggle_tool(self, checked):
@@ -72,7 +73,7 @@ class SampleDesign:
         self._restore_tool()
 
     def unload(self):
-        self.iface.removePluginMenu('&Sample Design', self.action)
+        self.iface.pluginMenu().removeAction(self.action)
         self.iface.removeToolBarIcon(self.action)
         if self.dock:
             try:
