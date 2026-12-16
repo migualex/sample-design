@@ -194,8 +194,8 @@ API_COLLECTIONS = {
 #   imagens     'fixas' = July 28 of anos_imagens (default IMAGE_YEARS of bdc_images);
 #               'mes_menor_nuvem' = composites of mes_imagens in anos_imagens, same 16-day
 #               slot every year, the one with the lowest total cloud cover;
-#               with meses_imagens (e.g. (7, 8, 9)) each year takes its own least-cloud
-#               composite starting in any of those months
+#               with meses_imagens (e.g. (7, 8, 9)) one image per month of each year,
+#               the least-cloud composite of that month, in the order years x months
 #   mascara     reference layers loaded with the images, clipped to the task tile:
 #               camadas = [(source, origem, filter_by_year)], where source is an API
 #               collection (e.g. 'nf_ref_supressao') or a TerraBrasilis WFS layer
@@ -207,8 +207,8 @@ API_PROJECTS = {
         'amostras': 'output', 'tarefas': 'ptn_tasks', 'tiles': 'tiles_ptn', 'classes': 'ptn_classes',
         'modos': ('square', 'polygon'), 'campos': ('data_ref', 'tipo_geom'),
         'max_scale': 10000,
-        # images of 2024, 2023 and 2022 (masks up to 2024): in each year, the 16-day
-        # composite with the lowest cloud cover starting in July, August or September
+        # 9 images (masks up to 2024): July, August and September of 2024, then 2023, then
+        # 2022, each one the 16-day composite of that month with the lowest cloud cover
         'imagens': 'mes_menor_nuvem', 'anos_imagens': (2024, 2023, 2022), 'meses_imagens': (7, 8, 9),
         'pacote': 'vs_pantanal',   # package file: workspace_vs_pantanal_<tile>.gpkg
         # the samples are copied to biomas_amostras.veg_sec.vs_ptn_2024 (criar_banco_vs.py)

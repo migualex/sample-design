@@ -51,7 +51,7 @@ from .api_endpoint import (ApiEndpointDialog, ApiEndpointWidget, apply_saved_end
                            save_endpoint)
 from .bdc_images  import (load_tile_images, remove_images, IMAGE_YEARS, LAYER_PROP as IMAGES_PROP, DATE_PROP,
                           best_aligned_composites, load_tile_composites,
-                          least_cloud_composites, months_label)
+                          least_cloud_by_month, months_label, pick_label)
 from . import bdc_auth, terraclass, workers
 from .prodes_masks import (fetch_tile_mask, write_mask, style_mask, add_above_images, add_separate_masks, MASK_GROUP,
                            remove_masks, MASK_PROP, MASK_VERSION)
@@ -2118,30 +2118,36 @@ class SamplerDock(QDockWidget):
         years, month = tuple(cfg['anos_imagens']), cfg.get('mes_imagens', 7)
         months = tuple(cfg.get('meses_imagens') or ())
         if months:
-            # each year on its own: least-cloud composite starting in any of the months
+            # one image per month of each year (e.g. 2024 jul, ago, set, then 2023, 2022):
+            # the least-cloud 16-day composite of that month
             self._log(f'Carregando imagens BDC do tile {tile}: {months_label(months)} de '
-                      f'{", ".join(str(y) for y in years)}, a de menor cobertura de nuvem em cada ano')
+                      f'{", ".join(str(y) for y in years)}, a de menor cobertura de nuvem em cada mês')
         else:
             self._log(f'Carregando imagens BDC do tile {tile}: julho de '
                       f'{", ".join(str(y) for y in years)}, menor cobertura de nuvem')
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             if months:
-                picks = least_cloud_composites(tile, years, months)
+                picks = least_cloud_by_month(tile, years, months)
             else:
                 picks = best_aligned_composites(tile, years, month)
             _group, subgroups = load_tile_composites(tile, picks, log=self._log, month=month,
                                                      months=months or None)
             com_imagem = [g for g in subgroups if g.findLayers()]
             self.connect_nav.set_groups(com_imagem, show_first=True)
-            ref = picks.get(years[0])
+            if months:
+                # reference date: the most recent image of the first (latest) year
+                feitas = [c for (y, _m), c in picks.items() if c and y == years[0]]
+                ref = max(feitas, key=lambda c: c['date']) if feitas else None
+            else:
+                ref = picks.get(years[0])
             if ref:
                 self._set_analysis_date(_parse_iso_date(ref['date']))
                 if self.work_package is not None:
                     self.work_package.set_meta({
                         'data_analise': ref['date'],
-                        'imagens': json.dumps({str(y): (c['date'], round(c['cloud'], 2)) if c else None
-                                               for y, c in picks.items()})})
+                        'imagens': json.dumps({pick_label(k): (c['date'], round(c['cloud'], 2)) if c else None
+                                               for k, c in picks.items()})})
             if not com_imagem:
                 self._log('Nenhuma imagem do BDC pôde ser carregada para este tile.')
         except Exception as e:
