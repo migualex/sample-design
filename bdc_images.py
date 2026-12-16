@@ -387,7 +387,32 @@ def build_vrt_from(tile, iso_date, hrefs):
     return (None, err) if err else (path, None)
 
 
-def load_tile_composites(tile, picks, log=None, month=7):
+def least_cloud_composites(tile, years, months):
+    """
+    One composite per year, chosen on its own: the 16-day composite with the lowest cloud
+    cover among those that start in any of the months (e.g. July, August and September).
+    Ties go to the earlier date. Returns {year: composite | None}.
+    """
+    got, _ = workers.run_wait({(y, m): (month_composites, tile, y, m) for y in years for m in months})
+    picks = {}
+    for y in years:
+        comps = [c for m in months for c in (got.get((y, m)) or [])]
+        picks[y] = min(comps, key=lambda c: (c['cloud'], c['date'])) if comps else None
+    return picks
+
+
+def months_label(months):
+    """'jul', 'jul a set' (consecutive months) or 'jul, set'."""
+    meses = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez']
+    months = sorted(months)
+    if len(months) == 1:
+        return meses[months[0] - 1]
+    if months == list(range(months[0], months[-1] + 1)):
+        return f'{meses[months[0] - 1]} a {meses[months[-1] - 1]}'
+    return ', '.join(meses[m - 1] for m in months)
+
+
+def load_tile_composites(tile, picks, log=None, month=7, months=None):
     """
     Loads the chosen composites ({year: composite}) into an "Imagens BDC — Tile X"
     group, one subgroup per year named with the date and cloud cover. Returns (group, subgroups).
@@ -395,8 +420,8 @@ def load_tile_composites(tile, picks, log=None, month=7):
     log = log or (lambda m: None)
     remove_images()
     project = QgsProject.instance()
-    meses = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez']
-    group = project.layerTreeRoot().addGroup(f'{GROUP_PREFIX} — Tile {tile} ({meses[month - 1]}, menor nuvem)')
+    rotulo = months_label(months or (month,))
+    group = project.layerTreeRoot().addGroup(f'{GROUP_PREFIX} — Tile {tile} ({rotulo}, menor nuvem)')
     group.setCustomProperty(LAYER_PROP, tile)
     subgroups = []
     vrts, errs = workers.run_wait({y: (build_vrt_from, tile, c['date'], c['hrefs'])
@@ -406,7 +431,7 @@ def load_tile_composites(tile, picks, log=None, month=7):
         sub.setCustomProperty(LAYER_PROP, tile)
         subgroups.append(sub)
         if not comp:
-            log(f'Imagem {year} do tile {tile}: nenhuma composição em {meses[month - 1]} no BDC.')
+            log(f'Imagem {year} do tile {tile}: nenhuma composição em {rotulo} no BDC.')
             sub.setName(f'{year} (indisponível)')
             continue
         d = comp['date']

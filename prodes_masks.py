@@ -15,7 +15,8 @@ import urllib.parse
 import urllib.request
 
 from qgis.core import (Qgis, QgsWkbTypes, QgsFeature, QgsFillSymbol, QgsGeometry,
-                       QgsProject, QgsCategorizedSymbolRenderer, QgsRendererCategory)
+                       QgsProject, QgsCategorizedSymbolRenderer, QgsRendererCategory,
+                       QgsSingleSymbolRenderer)
 
 from . import workers
 from .api_local import geojson_to_wkt
@@ -24,8 +25,9 @@ WFS_URL = 'https://terrabrasilis.dpi.inpe.br/geoserver/ows'
 MASK_PROP = 'sampledesign/mascara'   # marks the mask layer in the project
 # bump when the processing or the layers change, so packages download the mask again
 # (2: invalid TerraBrasilis polygons repaired before clipping; 3: NF reference layers)
-MASK_VERSION = 7   # 4: NF increments and residue; 5: general hydrography and forest counter-mask;
-                   # 6: Pantanal; 7: Pantanal counter-mask of the tile
+MASK_VERSION = 8   # 4: NF increments and residue; 5: general hydrography and forest counter-mask;
+                   # 6: Pantanal; 7: Pantanal counter-mask of the tile; 8: Pantanal from the API,
+                   # separate layers plus the counter-mask
 _TIMEOUT = 180
 
 # names shown in the legend for each origem
@@ -38,10 +40,23 @@ ORIGEM_NOMES = {
     'contramascara_floresta': 'Contramáscara das áreas florestais',
     'hidrografia_ptn': 'Hidrografia (Prodes Pantanal)',
     'supressao_ptn': 'Desmatamento acumulado até 2000 (Prodes Pantanal)',
-    'incremento_ptn': 'Incrementos de desmatamento (Prodes Pantanal)',
-    'residuo_ptn': 'Resíduo de desmatamento (Prodes Pantanal)',
+    'incremento_ptn': 'Incrementos anuais de desmatamento de 2001 a 2024 (Prodes Pantanal)',
+    'residuo_ptn': 'Resíduo de desmatamento de 2010 a 2024 (Prodes Pantanal)',
     'contramascara_tile': 'Contramáscara do tile (fora do desmatamento Prodes)',
 }
+# what each mask is: tooltip of the layer in the Layers panel (separate masks)
+ORIGEM_DESCRICAO = {
+    'hidrografia_ptn': 'Corpos d\'água (rios, lagoas e áreas alagáveis) mapeados pelo Prodes Pantanal. '
+                       'Não são áreas de desmatamento.',
+    'supressao_ptn': 'Área de vegetação nativa já suprimida até o ano 2000, ponto de partida do '
+                     'mapeamento anual do Prodes Pantanal.',
+    'incremento_ptn': 'Desmatamento novo detectado a cada ano pelo Prodes Pantanal, de 2001 até 2024.',
+    'contramascara_tile': 'Cobre a parte do tile fora do desmatamento Prodes (supressão até 2000, '
+                          'incrementos e resíduo), deixando à vista só a área a ser analisada.',
+    'residuo_ptn': 'Desmatamento de anos anteriores que não pôde ser visto no ano em que ocorreu '
+                   '(por exemplo, por nuvens) e foi incluído depois, de 2010 até 2024.',
+}
+MASK_GROUP = 'Máscaras de referência'
 # origens drawn as a translucent fill (no outline) instead of an outline
 FILLED = {'contramascara_floresta', 'contramascara_tile'}
 
@@ -196,6 +211,44 @@ def style_mask(layer, colors, hollow=False):
     layer.triggerRepaint()
 
 
+def add_separate_masks(items, images_prop, color=MASK_FILL, group_name=MASK_GROUP):
+    """
+    One layer per mask (items = [(origem, layer)]), each with a translucent black fill and no
+    outline, in a group right above the images, so each one can be switched off on its own.
+    The layer name says what it is; the tooltip (abstract) explains it. group_name=None:
+    the layers go straight above the images, without a group.
+    """
+    project = QgsProject.instance()
+    root = project.layerTreeRoot()
+    idx = len(root.children())
+    for i, node in enumerate(root.children()):
+        if node.customProperty(images_prop) is not None:
+            idx = i
+            break
+    group = None
+    if group_name:
+        group = root.insertGroup(idx, group_name)
+        group.setCustomProperty(MASK_PROP, '1')
+    for i, (origem, layer) in enumerate(items):
+        layer.setName(ORIGEM_NOMES.get(origem, origem))
+        texto = ORIGEM_DESCRICAO.get(origem, '')
+        if texto:
+            props = getattr(layer, 'serverProperties', None)
+            if props is not None and hasattr(props(), 'setAbstract'):
+                props().setAbstract(texto)
+            else:
+                layer.setAbstract(texto)
+        layer.setRenderer(QgsSingleSymbolRenderer(_fill_symbol(color)))
+        layer.setOpacity(1.0)
+        layer.setCustomProperty(MASK_PROP, '1')
+        project.addMapLayer(layer, False)
+        if group is not None:
+            group.addLayer(layer)
+        else:
+            root.insertLayer(idx + i, layer)
+    return group
+
+
 def add_above_images(layer, images_prop):
     """Adds the mask layer right above the image group (below the sample layers)."""
     project = QgsProject.instance()
@@ -215,3 +268,8 @@ def remove_masks():
     ids = [lid for lid, lyr in project.mapLayers().items() if lyr.customProperty(MASK_PROP) is not None]
     if ids:
         project.removeMapLayers(ids)
+    root = project.layerTreeRoot()
+    for group in [g for g in root.findGroups(True) if g.customProperty(MASK_PROP) is not None]:
+        parent = group.parent()
+        if parent is not None:
+            parent.removeChildNode(group)

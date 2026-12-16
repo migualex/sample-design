@@ -191,32 +191,40 @@ API_COLLECTIONS = {
 #   campos      extra sample fields of the samples collection
 #   max_scale   fixed maximum zoom (1:x)
 #   pacote      name of the package file: workspace_<pacote>_<tile>.gpkg
-#   imagens     'fixas' = July 28 of IMAGE_YEARS (bdc_images);
+#   imagens     'fixas' = July 28 of anos_imagens (default IMAGE_YEARS of bdc_images);
 #               'mes_menor_nuvem' = composites of mes_imagens in anos_imagens, same 16-day
-#               slot every year, the one with the lowest total cloud cover
+#               slot every year, the one with the lowest total cloud cover;
+#               with meses_imagens (e.g. (7, 8, 9)) each year takes its own least-cloud
+#               composite starting in any of those months
 #   mascara     reference layers loaded with the images, clipped to the task tile:
 #               camadas = [(source, origem, filter_by_year)], where source is an API
 #               collection (e.g. 'nf_ref_supressao') or a TerraBrasilis WFS layer
 #               ('workspace:layer'); cores = outline colour per origem (no fill);
-#               contramascara = origens of interest: the rest of the tile is covered
+#               contramascara = origens of interest: the rest of the tile is covered;
+#               separadas = one black translucent layer per origem, in a group
 API_PROJECTS = {
     ('Pantanal', 'Vegetação Secundária'): {
         'amostras': 'output', 'tarefas': 'ptn_tasks', 'tiles': 'tiles_ptn', 'classes': 'ptn_classes',
         'modos': ('square', 'polygon'), 'campos': ('data_ref', 'tipo_geom'),
-        'max_scale': 10000, 'imagens': 'fixas',
+        'max_scale': 10000,
+        # images of 2024, 2023 and 2022 (masks up to 2024): in each year, the 16-day
+        # composite with the lowest cloud cover starting in July, August or September
+        'imagens': 'mes_menor_nuvem', 'anos_imagens': (2024, 2023, 2022), 'meses_imagens': (7, 8, 9),
         'pacote': 'vs_pantanal',   # package file: workspace_vs_pantanal_<tile>.gpkg
         # the samples are copied to biomas_amostras.veg_sec.vs_ptn_2024 (criar_banco_vs.py)
-        # visual reference only (outlines): Prodes Pantanal layers read from the TerraBrasilis WFS
+        # visual reference only: Prodes Pantanal layers read from the API
         'mascara': {'ano': 2024, 'camadas': [
-            ('prodes-pantanal-nb:hydrography', 'hidrografia_ptn', False),
-            ('prodes-pantanal-nb:accumulated_deforestation_2000', 'supressao_ptn', False),
-            ('prodes-pantanal-nb:yearly_deforestation', 'incremento_ptn', True),
-            ('prodes-pantanal-nb:residual', 'residuo_ptn', True),
-        ], 'cores': {'hidrografia_ptn': '#0070FF', 'supressao_ptn': '#FFFF00',
-                     'incremento_ptn': '#FF3030', 'residuo_ptn': '#FF00FF',
-                     'contramascara_tile': '0,0,0,155'},
-            # secondary vegetation is looked for inside the Prodes deforestation only: the rest
-            # of the tile is covered (black, alpha 155); the layers themselves are not drawn
+            # TerraBrasilis Prodes Pantanal shapefiles loaded into the API (criar_banco_vs.py);
+            # the TerraBrasilis WFS was often slow or out of the air
+            ('ptn_ref_hidrografia', 'hidrografia_ptn', False),
+            ('ptn_ref_supressao', 'supressao_ptn', False),
+            ('ptn_ref_incremento', 'incremento_ptn', True),
+            ('ptn_ref_residuo', 'residuo_ptn', True),
+        ],
+            # secondary vegetation is looked for inside the Prodes deforestation: only the
+            # counter-mask (rest of the tile, black, alpha 155) goes to the Layers panel; the
+            # Prodes layers stay in the package, used to build it
+            'separadas': True, 'somente_contramascara': True,
             'contramascara': ('supressao_ptn', 'incremento_ptn', 'residuo_ptn')},
     },
     ('Amazônia', 'Não Floresta'): {

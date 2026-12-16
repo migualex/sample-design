@@ -50,9 +50,10 @@ from .api_local  import PantanalVSApi, ApiError, geojson_to_wkt, now_iso
 from .api_endpoint import (ApiEndpointDialog, ApiEndpointWidget, apply_saved_endpoint,
                            save_endpoint)
 from .bdc_images  import (load_tile_images, remove_images, IMAGE_YEARS, LAYER_PROP as IMAGES_PROP, DATE_PROP,
-                          best_aligned_composites, load_tile_composites)
+                          best_aligned_composites, load_tile_composites,
+                          least_cloud_composites, months_label)
 from . import bdc_auth, terraclass, workers
-from .prodes_masks import (fetch_tile_mask, write_mask, style_mask, add_above_images,
+from .prodes_masks import (fetch_tile_mask, write_mask, style_mask, add_above_images, add_separate_masks, MASK_GROUP,
                            remove_masks, MASK_PROP, MASK_VERSION)
 from .class_manager_dialog import ClassManagerDialog
 from .connect_nav import ConnectNav
@@ -2093,7 +2094,7 @@ class SamplerDock(QDockWidget):
             d = self.analysis_date
             years, ref = (d.year, d.year - 1, d.year - 2), (d.month, d.day)
         else:
-            years, ref = IMAGE_YEARS, (7, 28)
+            years, ref = tuple(cfg.get('anos_imagens') or IMAGE_YEARS), (7, 28)
         anos = ', '.join(str(y) for y in years)
         self._log(f'Carregando imagens BDC do tile {tile} ({ref[1]:02d}/{ref[0]:02d} de {anos})')
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
@@ -2115,12 +2116,22 @@ class SamplerDock(QDockWidget):
         composite becomes the reference date (series and data_ref).
         """
         years, month = tuple(cfg['anos_imagens']), cfg.get('mes_imagens', 7)
-        self._log(f'Carregando imagens BDC do tile {tile}: julho de '
-                  f'{", ".join(str(y) for y in years)}, menor cobertura de nuvem')
+        months = tuple(cfg.get('meses_imagens') or ())
+        if months:
+            # each year on its own: least-cloud composite starting in any of the months
+            self._log(f'Carregando imagens BDC do tile {tile}: {months_label(months)} de '
+                      f'{", ".join(str(y) for y in years)}, a de menor cobertura de nuvem em cada ano')
+        else:
+            self._log(f'Carregando imagens BDC do tile {tile}: julho de '
+                      f'{", ".join(str(y) for y in years)}, menor cobertura de nuvem')
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            picks = best_aligned_composites(tile, years, month)
-            _group, subgroups = load_tile_composites(tile, picks, log=self._log, month=month)
+            if months:
+                picks = least_cloud_composites(tile, years, months)
+            else:
+                picks = best_aligned_composites(tile, years, month)
+            _group, subgroups = load_tile_composites(tile, picks, log=self._log, month=month,
+                                                     months=months or None)
             com_imagem = [g for g in subgroups if g.findLayers()]
             self.connect_nav.set_groups(com_imagem, show_first=True)
             ref = picks.get(years[0])
@@ -2150,7 +2161,8 @@ class SamplerDock(QDockWidget):
         try:
             if not wp.has_layer(LYR_MASCARA):
                 wp.ensure_schema(mask=True)
-            lyr = self._package_layer(wp, LYR_MASCARA) if restored else None
+            # separate masks are filtered views: the package layer is always opened unfiltered
+            lyr = self._package_layer(wp, LYR_MASCARA) if restored and not cfg.get('separadas') else None
             novo = lyr is None
             if novo:
                 lyr = wp.open_layer(LYR_MASCARA, 'Máscaras de referência')
@@ -2176,6 +2188,22 @@ class SamplerDock(QDockWidget):
                 wp.set_meta({'mascara_ano': cfg['ano'], 'mascara_versao': MASK_VERSION,
                              'mascara_em': now_iso()})
                 self._log(f'Máscaras de referência gravadas no pacote: {n} polígono(s).')
+            if cfg.get('separadas'):
+                # one layer per mask (filtered views of the package layer) in a group
+                remove_masks()
+                itens = []
+                origens = [o for _s, o, _y in cfg['camadas']]
+                if cfg.get('contramascara'):
+                    origens.insert(0, 'contramascara_tile')
+                if cfg.get('somente_contramascara'):
+                    origens = ['contramascara_tile']
+                for origem in origens:
+                    sub = wp.open_layer(LYR_MASCARA, origem)
+                    if sub is not None and sub.setSubsetString(f"origem = '{origem}'"):
+                        itens.append((origem, sub))
+                add_separate_masks(itens, IMAGES_PROP,
+                                   group_name=None if cfg.get('somente_contramascara') else MASK_GROUP)
+                return
             lyr.setName('Máscaras de referência')
             style_mask(lyr, cfg.get('cores') or {o: '#FFFF00' for _s, o, _y in cfg['camadas']},
                        hollow=bool(cfg.get('contramascara')))
@@ -4583,6 +4611,22 @@ class SamplerDock(QDockWidget):
                 finally:
                     QApplication.restoreOverrideCursor()
                 self._val_masks[tile] = feats
+            if cfg.get('separadas'):
+                itens = []
+                origens = [o for _s, o, _y in cfg['camadas']]
+                if cfg.get('contramascara'):
+                    origens.insert(0, 'contramascara_tile')
+                if cfg.get('somente_contramascara'):
+                    origens = ['contramascara_tile']
+                for origem in origens:
+                    sub = QgsVectorLayer('MultiPolygon?crs=EPSG:4326&field=origem:string(40)&field=ano:integer'
+                                         '&field=classe:string(60)', origem, 'memory')
+                    sub.setCustomProperty('skipMemoryLayersCheck', 1)
+                    write_mask(sub, [f for f in feats if f[0] == origem])
+                    itens.append((origem, sub))
+                add_separate_masks(itens, IMAGES_PROP,
+                                   group_name=None if cfg.get('somente_contramascara') else MASK_GROUP)
+                return
             lyr = QgsVectorLayer('MultiPolygon?crs=EPSG:4326&field=origem:string(40)&field=ano:integer'
                                  '&field=classe:string(60)', 'Máscaras de referência', 'memory')
             lyr.setCustomProperty('skipMemoryLayersCheck', 1)
