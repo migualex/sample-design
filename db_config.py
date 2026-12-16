@@ -231,6 +231,7 @@ API_PROJECTS = {
         'amostras': 'nf_output', 'tarefas': 'nf_tasks', 'tiles': 'tiles_nf', 'classes': 'nf_classes',
         'modos': ('square', 'polygon'), 'campos': ('data_ref', 'tipo_geom'),
         'max_scale': 10000,
+        'pacote': 'nf_amazonia',   # package file: workspace_nf_amazonia_<tile>.gpkg
         # "Coleta Disciplina": users who also collect points with their own class list.
         # The points stay only in the package (never sent to the API) and are exported
         # as GeoPackage; the polygons/squares ("Coleta Prodes") go to the API as usual.
