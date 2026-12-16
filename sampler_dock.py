@@ -2132,7 +2132,7 @@ class SamplerDock(QDockWidget):
             else:
                 picks = best_aligned_composites(tile, years, month)
             _group, subgroups = load_tile_composites(tile, picks, log=self._log, month=month,
-                                                     months=months or None)
+                                                     months=months or None, rgb=cfg.get('composicao'))
             com_imagem = [g for g in subgroups if g.findLayers()]
             self.connect_nav.set_groups(com_imagem, show_first=True)
             if months:
@@ -2455,7 +2455,7 @@ class SamplerDock(QDockWidget):
         try:
             wp = WorkPackage(path)
             meta = {
-                'versao_plugin': '0.85',
+                'versao_plugin': '0.87',
                 'api_url': self.vs_api.client.base_url,
                 'username': username,
                 'nome_completo': self.user_info.get('nome_completo') or username,

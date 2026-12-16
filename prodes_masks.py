@@ -27,7 +27,7 @@ MASK_PROP = 'sampledesign/mascara'   # marks the mask layer in the project
 # (2: invalid TerraBrasilis polygons repaired before clipping; 3: NF reference layers)
 MASK_VERSION = 8   # 4: NF increments and residue; 5: general hydrography and forest counter-mask;
                    # 6: Pantanal; 7: Pantanal counter-mask of the tile; 8: Pantanal from the API,
-                   # separate layers plus the counter-mask
+                   # separate layers plus the counter-mask (Pantanal 2023 re-downloads by 'ano')
 _TIMEOUT = 180
 
 # names shown in the legend for each origem
@@ -39,9 +39,10 @@ ORIGEM_NOMES = {
     'hidrografia': 'Hidrografia',
     'contramascara_floresta': 'Contramáscara das áreas florestais',
     'hidrografia_ptn': 'Hidrografia (Prodes Pantanal)',
-    'supressao_ptn': 'Desmatamento acumulado até 2000 (Prodes Pantanal)',
-    'incremento_ptn': 'Incrementos anuais de desmatamento de 2001 a 2024 (Prodes Pantanal)',
-    'residuo_ptn': 'Resíduo de desmatamento de 2010 a 2024 (Prodes Pantanal)',
+    'supressao_ptn': 'Área acumulada de supressão de vegetação nativa até 2000 (Prodes Pantanal)',
+    'incremento_ptn': 'Incremento anual na supressão da vegetação nativa de 2004 a 2023 (Prodes Pantanal)',
+    'residuo_ptn': 'Resíduo anual na supressão da vegetação nativa até 2023 (Prodes Pantanal)',
+    'marco_ue_ptn': 'Marco UE 2020 (Prodes Pantanal)',
     'contramascara_tile': 'Contramáscara do tile (fora do desmatamento Prodes)',
 }
 # what each mask is: tooltip of the layer in the Layers panel (separate masks)
@@ -50,11 +51,13 @@ ORIGEM_DESCRICAO = {
                        'Não são áreas de desmatamento.',
     'supressao_ptn': 'Área de vegetação nativa já suprimida até o ano 2000, ponto de partida do '
                      'mapeamento anual do Prodes Pantanal.',
-    'incremento_ptn': 'Desmatamento novo detectado a cada ano pelo Prodes Pantanal, de 2001 até 2024.',
-    'contramascara_tile': 'Cobre a parte do tile fora do desmatamento Prodes (supressão até 2000, '
-                          'incrementos e resíduo), deixando à vista só a área a ser analisada.',
+    'incremento_ptn': 'Supressão nova detectada a cada ano pelo Prodes Pantanal, de 2004 até 2023.',
+    'marco_ue_ptn': 'Desmatamento do marco da União Europeia (corte em 31/12/2020), Prodes Pantanal.',
+    'contramascara_tile': 'Cobre a parte do tile fora do desmatamento Prodes (supressão acumulada '
+                          'até 2000, incremento anual de 2004 a 2023, resíduo até 2023 e marco UE), '
+                          'deixando à vista só a área a ser analisada.',
     'residuo_ptn': 'Desmatamento de anos anteriores que não pôde ser visto no ano em que ocorreu '
-                   '(por exemplo, por nuvens) e foi incluído depois, de 2010 até 2024.',
+                   '(por exemplo, por nuvens) e foi incluído depois, até 2023.',
 }
 MASK_GROUP = 'Máscaras de referência'
 # origens drawn as a translucent fill (no outline) instead of an outline
@@ -94,7 +97,8 @@ _fetch_layer = _fetch_wfs
 def fetch_tile_mask(tile_geom, year, layers, log=None, client=None, counter=None):
     """
     Reference features of the tile: list of (origem, ano, classe, QgsGeometry), clipped to
-    the tile. layers = [(source, origem, filter_by_year)]; source 'workspace:layer' is read
+    the tile. layers = [(source, origem, by_year)], by_year False (all years), True (up to
+    year) or (first, last); source 'workspace:layer' is read
     from the TerraBrasilis WFS, any other name from the API collection of that name.
     counter = origens of interest: the rest of the tile becomes one 'contramascara_tile'
     feature (filled), so only those areas stay visible.
@@ -115,8 +119,11 @@ def fetch_tile_mask(tile_geom, year, layers, log=None, client=None, counter=None
         for f in feats:
             p = f.get('properties') or {}
             ano = p.get('year')
-            if by_year and ano is not None and int(ano) > year:
-                continue
+            if by_year and ano is not None:
+                # True: up to the mask year; (first, last): only those years
+                lo, hi = by_year if isinstance(by_year, (tuple, list)) else (None, year)
+                if (lo is not None and int(ano) < lo) or (hi is not None and int(ano) > hi):
+                    continue
             wkt = geojson_to_wkt(f.get('geometry'))
             if not wkt:
                 continue

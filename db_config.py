@@ -207,25 +207,29 @@ API_PROJECTS = {
         'amostras': 'output', 'tarefas': 'ptn_tasks', 'tiles': 'tiles_ptn', 'classes': 'ptn_classes',
         'modos': ('square', 'polygon'), 'campos': ('data_ref', 'tipo_geom'),
         'max_scale': 10000,
-        # 9 images (masks up to 2024): July, August and September of 2024, then 2023, then
+        # 9 images: July, August and September of 2024, then 2023, then
         # 2022, each one the 16-day composite of that month with the lowest cloud cover
         'imagens': 'mes_menor_nuvem', 'anos_imagens': (2024, 2023, 2022), 'meses_imagens': (7, 8, 9),
+        # band composition of the VRT (R, G, B): the Pantanal team works in 8/11/4
+        'composicao': ('B08', 'B11', 'B04'),
         'pacote': 'vs_pantanal',   # package file: workspace_vs_pantanal_<tile>.gpkg
         # the samples are copied to biomas_amostras.veg_sec.vs_ptn_2024 (criar_banco_vs.py)
         # visual reference only: Prodes Pantanal layers read from the API
-        'mascara': {'ano': 2024, 'camadas': [
+        'mascara': {'ano': 2023, 'camadas': [
             # TerraBrasilis Prodes Pantanal shapefiles loaded into the API (criar_banco_vs.py);
-            # the TerraBrasilis WFS was often slow or out of the air
+            # the TerraBrasilis WFS was often slow or out of the air. Third item: False = all
+            # years, True = up to 'ano', (first, last) = only those years
             ('ptn_ref_hidrografia', 'hidrografia_ptn', False),
             ('ptn_ref_supressao', 'supressao_ptn', False),
-            ('ptn_ref_incremento', 'incremento_ptn', True),
+            ('ptn_ref_incremento', 'incremento_ptn', (2004, 2023)),
             ('ptn_ref_residuo', 'residuo_ptn', True),
+            ('ptn_ref_marco', 'marco_ue_ptn', False),
         ],
             # secondary vegetation is looked for inside the Prodes deforestation: only the
             # counter-mask (rest of the tile, black, alpha 155) goes to the Layers panel; the
             # Prodes layers stay in the package, used to build it
             'separadas': True, 'somente_contramascara': True,
-            'contramascara': ('supressao_ptn', 'incremento_ptn', 'residuo_ptn')},
+            'contramascara': ('supressao_ptn', 'incremento_ptn', 'residuo_ptn', 'marco_ue_ptn')},
     },
     ('Amazônia', 'Não Floresta'): {
         'amostras': 'nf_output', 'tarefas': 'nf_tasks', 'tiles': 'tiles_nf', 'classes': 'nf_classes',
