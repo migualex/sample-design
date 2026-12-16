@@ -387,23 +387,32 @@ def build_vrt_from(tile, iso_date, hrefs):
     return (None, err) if err else (path, None)
 
 
-def least_cloud_composites(tile, years, months):
+MESES = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez']
+
+
+def least_cloud_by_month(tile, years, months):
     """
-    One composite per year, chosen on its own: the 16-day composite with the lowest cloud
-    cover among those that start in any of the months (e.g. July, August and September).
-    Ties go to the earlier date. Returns {year: composite | None}.
+    One composite per month of each year, in the given order (e.g. 2024 jul, ago, set,
+    then 2023, then 2022): the 16-day composite of that month with the lowest cloud cover
+    (ties: the earlier date). Returns {(year, month): composite | None}.
     """
     got, _ = workers.run_wait({(y, m): (month_composites, tile, y, m) for y in years for m in months})
     picks = {}
     for y in years:
-        comps = [c for m in months for c in (got.get((y, m)) or [])]
-        picks[y] = min(comps, key=lambda c: (c['cloud'], c['date'])) if comps else None
+        for m in months:
+            comps = got.get((y, m)) or []
+            picks[(y, m)] = min(comps, key=lambda c: (c['cloud'], c['date'])) if comps else None
     return picks
+
+
+def pick_label(key):
+    """'2024' for a year key, '2024 jul' for a (year, month) key."""
+    return f'{key[0]} {MESES[key[1] - 1]}' if isinstance(key, tuple) else str(key)
 
 
 def months_label(months):
     """'jul', 'jul a set' (consecutive months) or 'jul, set'."""
-    meses = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez']
+    meses = MESES
     months = sorted(months)
     if len(months) == 1:
         return meses[months[0] - 1]
@@ -426,16 +435,18 @@ def load_tile_composites(tile, picks, log=None, month=7, months=None):
     subgroups = []
     vrts, errs = workers.run_wait({y: (build_vrt_from, tile, c['date'], c['hrefs'])
                                    for y, c in picks.items() if c}, 'gdal')
-    for year, comp in picks.items():
-        sub = group.addGroup(str(year))
+    for key, comp in picks.items():
+        year = pick_label(key)
+        onde = MESES[key[1] - 1] if isinstance(key, tuple) else rotulo
+        sub = group.addGroup(year)
         sub.setCustomProperty(LAYER_PROP, tile)
         subgroups.append(sub)
         if not comp:
-            log(f'Imagem {year} do tile {tile}: nenhuma composição em {rotulo} no BDC.')
+            log(f'Imagem {year} do tile {tile}: nenhuma composição em {onde} no BDC.')
             sub.setName(f'{year} (indisponível)')
             continue
         d = comp['date']
-        path, err = vrts.get(year) or (None, str(errs.get(year)))
+        path, err = vrts.get(key) or (None, str(errs.get(key)))
         lyr = raster_layer(path, f'S2-16D_V2_{tile}_{d.replace("-", "")}.vrt') if path else None
         if err or lyr is None or not lyr.isValid():
             log(f'Imagem {year} do tile {tile}: {err or "o QGIS não conseguiu abrir o VRT."}')
