@@ -334,14 +334,17 @@ def best_aligned_composites(tile, years, month=7):
     return {y: (min(by_year[y], key=lambda c: c['cloud']) if by_year[y] else None) for y in years}
 
 
-def write_rgb_vrt(path, hrefs):
+def write_rgb_vrt(path, hrefs, rgb=None):
     """
-    8-bit RGB VRT (R=B11, G=B08, B=B04) reading the BDC COGs directly, with the fixed
+    8-bit RGB VRT reading the BDC COGs directly (hrefs in BANDS order), with the fixed
     mapping contrast (STRETCH) applied by each source (ScaleOffset/ScaleRatio; GDAL clips
-    to 0-255). Nothing is written to disk. Returns an error message or None.
+    to 0-255). rgb = band names for R, G, B (default BANDS: R=B11, G=B08, B=B04).
+    Nothing is written to disk. Returns an error message or None.
     """
+    by_band = dict(zip(BANDS, hrefs))
+    rgb = tuple(rgb or BANDS)
     try:
-        src = gdal.Open(vsicurl(hrefs[0]))
+        src = gdal.Open(vsicurl(by_band[rgb[0]]))
     except Exception as e:
         return explain(e)
     if src is None:
@@ -351,7 +354,8 @@ def write_rgb_vrt(path, hrefs):
     srs = escape(src.GetProjection())
     src = None
     bands = []
-    for i, (name, href, interp) in enumerate(zip(BANDS, hrefs, ('Red', 'Green', 'Blue')), 1):
+    for i, (name, interp) in enumerate(zip(rgb, ('Red', 'Green', 'Blue')), 1):
+        href = by_band[name]
         lo, hi = STRETCH[name]
         ratio = 255.0 / (hi - lo)
         bands.append(f'''  <VRTRasterBand dataType="Byte" band="{i}">
@@ -378,13 +382,18 @@ def raster_layer(path, name):
     return lyr
 
 
-def build_vrt_from(tile, iso_date, hrefs):
-    """RGB VRT in memory for an explicit composite. Returns (path, error)."""
+def build_vrt_from(tile, iso_date, hrefs, rgb=None):
+    """RGB VRT in memory for an explicit composite (rgb: see write_rgb_vrt). Returns (path, error)."""
     _configure_gdal()
-    path = f'{VSIMEM_DIR}/S2-16D_V2_{tile}_{iso_date.replace("-", "")}.vrt'
+    path = f'{VSIMEM_DIR}/S2-16D_V2_{tile}_{iso_date.replace("-", "")}{_rgb_suffix(rgb)}.vrt'
     _unlink(path)
-    err = write_rgb_vrt(path, hrefs)
+    err = write_rgb_vrt(path, hrefs, rgb)
     return (None, err) if err else (path, None)
+
+
+def _rgb_suffix(rgb):
+    """'' for the default composition, else e.g. '_B08B11B04' (other VRT path and layer name)."""
+    return '' if not rgb or tuple(rgb) == BANDS else '_' + ''.join(rgb)
 
 
 MESES = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez']
@@ -421,10 +430,11 @@ def months_label(months):
     return ', '.join(meses[m - 1] for m in months)
 
 
-def load_tile_composites(tile, picks, log=None, month=7, months=None):
+def load_tile_composites(tile, picks, log=None, month=7, months=None, rgb=None):
     """
     Loads the chosen composites ({year: composite}) into an "Imagens BDC — Tile X"
-    group, one subgroup per year named with the date and cloud cover. Returns (group, subgroups).
+    group, one subgroup per year named with the date and cloud cover. rgb = band names
+    for R, G, B (default BANDS, 11/8/4). Returns (group, subgroups).
     """
     log = log or (lambda m: None)
     remove_images()
@@ -433,7 +443,7 @@ def load_tile_composites(tile, picks, log=None, month=7, months=None):
     group = project.layerTreeRoot().addGroup(f'{GROUP_PREFIX} — Tile {tile} ({rotulo}, menor nuvem)')
     group.setCustomProperty(LAYER_PROP, tile)
     subgroups = []
-    vrts, errs = workers.run_wait({y: (build_vrt_from, tile, c['date'], c['hrefs'])
+    vrts, errs = workers.run_wait({y: (build_vrt_from, tile, c['date'], c['hrefs'], rgb)
                                    for y, c in picks.items() if c}, 'gdal')
     for key, comp in picks.items():
         year = pick_label(key)
@@ -447,7 +457,7 @@ def load_tile_composites(tile, picks, log=None, month=7, months=None):
             continue
         d = comp['date']
         path, err = vrts.get(key) or (None, str(errs.get(key)))
-        lyr = raster_layer(path, f'S2-16D_V2_{tile}_{d.replace("-", "")}.vrt') if path else None
+        lyr = raster_layer(path, f'S2-16D_V2_{tile}_{d.replace("-", "")}{_rgb_suffix(rgb)}.vrt') if path else None
         if err or lyr is None or not lyr.isValid():
             log(f'Imagem {year} do tile {tile}: {err or "o QGIS não conseguiu abrir o VRT."}')
             if path:
