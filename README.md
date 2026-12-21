@@ -17,7 +17,19 @@ SD requires QGIS 4.2. To install or update:
 
 1. Remove any previous version under **Plugins → Manage and Install Plugins → Installed**.
 2. Under **Install from ZIP**, select the SD `.zip` file.
-3. Request your personal access key from the project coordination.
+3. Install the `psycopg2` library in the QGIS Python environment. On Windows, open the **OSGeo4W Shell** (installed with QGIS) and run:
+
+   ```
+   python -m pip install --user psycopg2-binary
+   ```
+
+   On Linux, run:
+
+   ```
+   sudo apt install python3-psycopg2
+   ```
+
+4. Request your personal access key from the project coordination.
 
 # Documentation
 
@@ -37,12 +49,6 @@ The [user manual](MANUAL.md) (in Portuguese) describes each step of SD, from log
 SD communicates with the server through an HTTPS API. Unlike institutional systems such as TerraBrasilis, which are hosted on servers with a fixed INPE domain and IP address, the collection server is a workstation without a public address, exposed through Tailscale Funnel at a `*.ts.net` address with an automatically managed certificate. Analysts only need QGIS and an access key.
 
 On the server, requests go through an access control layer, which stores keys only as SHA-256 hashes and assigns them read, write or administration profiles, and then reach pygeoapi, which publishes a local PostgreSQL/PostGIS database following the OGC API – Features standard. The database and pygeoapi only accept connections from the server itself, and every write is replicated to the central database through triggers and `postgres_fdw`. On the analyst's side, samples are stored in a local GeoPackage and only uploaded when the task is finished, so work can be interrupted and resumed without a connection.
-
-| Project | Access | Imagery (R/G/B) |
-|---|---|---|
-| Secondary Vegetation – Pantanal | API | Jul–Sep of 2024, 2023 and 2022 (B08/B11/B04) |
-| Non-Forest – Amazon | API | Jul of 2026, 2025 and 2024 (B11/B08/B04) |
-| Prodes Amazon and Pantanal | direct database (INPE internal network) | — |
 
 # Repository structure
 

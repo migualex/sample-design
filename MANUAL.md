@@ -102,13 +102,3 @@ Para corrigir uma amostra, selecione-a no mapa, escolha a classe correta e cliqu
 Administradores e auditores editam a lista de classes em **Gerenciar classes**: adicionar, remover, reordenar e mudar a cor. A lista salva vale para toda a equipe.
 
 <p align="center"><img src="figures/15_gerenciar_classes.png" alt="Gerenciar classes" width="520"/></p>
-
-## 10. Rede interna do INPE
-
-Os projetos Prodes Amazônia e Prodes Pantanal e a aba **Validação** usam a conexão direta ao banco e funcionam apenas na rede interna (ver [README](README.md)). O login confere a senha no banco, e **Criar conta** cadastra novos usuários. As amostras são gravadas diretamente na camada `[Projeto] [Bioma] [usuário]`; **Atualizar mapa** recarrega os dados, e **Gerenciar usuários** permite ao administrador conceder ou retirar os perfis de administrador e auditor.
-
-<p align="center">
-  <img src="figures/03b_login_rede_interna.png" alt="Login na rede interna" width="320"/>
-  &nbsp;&nbsp;
-  <img src="figures/03c_criar_conta.png" alt="Criar conta" width="320"/>
-</p>
