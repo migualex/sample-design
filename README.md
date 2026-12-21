@@ -9,9 +9,9 @@
   <img src="https://img.shields.io/badge/license-GPLv3-5A7080" />
 </p>
 
-Sample Design (SD) is a QGIS plugin developed by the BiomasBR Program (INPE) for collecting land use and land cover samples used to train Sentinel-2 time series classifiers with the [sits](https://e-sensing.github.io/sitsbook/) package. SD manages the distribution of tasks among analysts, visual interpretation, sample auditing and the upload of data to the program's central database, ensuring that each area is interpreted only once and that the authorship and review of every sample are recorded.
+Sample Design (SD) is a QGIS plugin developed by the BiomasBR Program at INPE to support the collection of land use and land cover samples for training Sentinel-2 time series classifiers with the [SITS](https://e-sensing.github.io/sitsbook/) package. SD coordinates the work of interpreter teams across the whole workflow: it assigns areas to analysts, supports visual interpretation, enables auditing by a second interpreter, and sends the samples to the program's central database. Each area is interpreted only once, and the author and reviewer of every sample are recorded.
 
-# Installation
+## Installation
 
 SD requires QGIS 4.2. To install or update:
 
@@ -31,11 +31,11 @@ SD requires QGIS 4.2. To install or update:
 
 4. Request your personal access key from the project coordination.
 
-# Documentation
+## Documentation
 
 The [user manual](MANUAL.md) (in Portuguese) describes each step of SD, from login to task completion and auditing. Every step is illustrated with screenshots.
 
-# Methodology
+## Methodology
 
 - **Work unit:** cells of the Brazil Data Cube tile grid (Ferreira *et al.*, 2020), locked to the analyst until the task is finished.
 - **Imagery:** Sentinel-2 color composites from the BDC STAC catalog, using the least cloudy image of each reference month.
@@ -44,13 +44,13 @@ The [user manual](MANUAL.md) (in Portuguese) describes each step of SD, from log
 - **Time series:** median of the pixels within each sample, with optional Savitzky-Golay smoothing.
 - **Validation:** map accuracy assessment following Olofsson *et al.* (2014).
 
-# Architecture
+## Architecture
 
 SD communicates with the server through an HTTPS API. Unlike institutional systems such as TerraBrasilis, which are hosted on servers with a fixed INPE domain and IP address, the collection server is a workstation without a public address, exposed through Tailscale Funnel at a `*.ts.net` address with an automatically managed certificate. Analysts only need QGIS and an access key.
 
 On the server, requests go through an access control layer, which stores keys only as SHA-256 hashes and assigns them read, write or administration profiles, and then reach pygeoapi, which publishes a local PostgreSQL/PostGIS database following the OGC API – Features standard. The database and pygeoapi only accept connections from the server itself, and every write is replicated to the central database through triggers and `postgres_fdw`. On the analyst's side, samples are stored in a local GeoPackage and only uploaded when the task is finished, so work can be interrupted and resumed without a connection.
 
-# Repository structure
+## Repository structure
 
 - `sample_design.py`: SD registration in QGIS
 - `sampler_dock.py`: main panel and collection tools
@@ -64,12 +64,12 @@ On the server, requests go through an access control layer, which stores keys on
 - `workers.py`: background tasks
 - `figures/`: manual figures
 
-# References
+## References
 
 FERREIRA, K. R. *et al.* Earth observation data cubes for Brazil: requirements, methodology and products. *Remote Sensing*, v. 12, n. 24, 4033, 2020.
 
 OLOFSSON, P. *et al.* Good practices for estimating area and assessing accuracy of land change. *Remote Sensing of Environment*, v. 148, p. 42–57, 2014.
 
-# License
+## License
 
 Distributed under the [GNU General Public License v3.0](https://github.com/migualex/sample-design/blob/main/LICENSE.txt).
