@@ -17,7 +17,7 @@ except ImportError:
 
 from qgis.core import QgsVectorLayer, QgsDataSourceUri
 
-from .olofsson import pick_fields
+from .accuracy import pick_fields
 from .db_config import (
     DB_HOST, DB_PORT, DB_NAME,
     DB_ADMIN_USER, DB_ADMIN_PASS,
@@ -797,17 +797,18 @@ class DBManager:
         conn_admin = self._project_admin_conn('Pantanal', 'Vegetação Secundária')
         cur = conn_admin.cursor()
         try:
-            # implicit agreement: label_audit = label
+            # implicit agreement: label_audit = label (and audit = auditor) on the
+            # interpreter's samples of the cell that were not reclassified
             cur.execute(f"""
                 UPDATE {schema}.{table} AS a
-                SET label_audit = a.label
+                SET label_audit = a.label, audit = %s
                 FROM public.ptn_tasks AS g
                 WHERE g.cell_oid = %s
                 AND ST_Intersects(a.geom, g.geom)
                 AND a.analyst = %s
-                AND a.audit = %s
+                AND (a.audit IS NULL OR a.audit = %s)
                 AND a.label_audit IS NULL
-            """, (cell_oid, interpreter_username, auditor_username))
+            """, (auditor_username, cell_oid, interpreter_username, auditor_username))
 
             cur.execute("""
                 UPDATE public.ptn_tasks
@@ -830,32 +831,10 @@ class DBManager:
 
     def fill_audit_for_cell(self, cell_oid, auditor_username, interpreter_username):
         """
-        Sets 'audit' to the auditor on the interpreter's samples in the cell that
-        have no auditor yet.
+        No longer pre-fills 'audit' when the audit starts: 'audit' is filled only when
+        the auditor reclassifies a sample or confirms it when finishing (finish_audit).
         """
-        config = self._get_config('Pantanal', 'Vegetação Secundária')
-        schema = config['schema']
-        table  = config['table']
-        conn = self._project_admin_conn('Pantanal', 'Vegetação Secundária')
-        cur = conn.cursor()
-        try:
-            cur.execute(f"""
-                UPDATE {schema}.{table} AS a
-                SET audit = %s
-                FROM public.ptn_tasks AS g
-                WHERE g.cell_oid = %s
-                AND ST_Intersects(a.geom, g.geom)
-                AND a.analyst = %s
-                AND a.audit IS NULL
-            """, (auditor_username, cell_oid, interpreter_username))
-            conn.commit()
-            return True
-        except Exception as e:
-            conn.rollback()
-            return False
-        finally:
-            cur.close()
-            conn.close()
+        return True
 
     def admin_reset_cell(self, cell_oid):
         """Admin: fully resets a cell (analysts, dates, flags)."""

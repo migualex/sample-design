@@ -43,8 +43,8 @@ from qgis.core import (
 )
 from qgis.gui import QgsVertexMarker
 
-from . import olofsson as olo
-from . import rds
+from . import accuracy
+from . import accuracy as olo   # Olofsson estimators
 from . import workers
 from .db_config import VALIDACAO_ESCALA
 
@@ -1497,7 +1497,7 @@ class ValidationPanel(QWidget):
         labels = []
         if path:
             try:
-                labels = rds.labels(path)
+                labels = accuracy.labels(path)
             except Exception as e:
                 QMessageBox.warning(self, 'Modelo', f'Não foi possível ler as classes de {os.path.basename(path)}: {e}')
                 return
@@ -1895,7 +1895,7 @@ class ValidationPanel(QWidget):
         for t, (x0, y0, x1, y1) in sorted(self._boxes.items(), key=lambda kv: kv[0] != shown):
             if x0 <= p.xy.x() <= x1 and y0 <= p.xy.y() <= y1:
                 return t
-        from .bdc_images import cube_items
+        from .images import cube_items
         ref = self._image_date() or date(date.today().year - 1, 7, 28)
         try:
             items = workers.call_wait(cube_items, p.xy.x(), p.xy.y(), ref, ref)

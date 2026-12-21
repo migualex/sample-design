@@ -21,8 +21,8 @@ from qgis.PyQt.QtWidgets import (
     QLabel, QListWidget, QListWidgetItem, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 from . import workers
-from .bdc_auth import explain, request as bdc_request, vsicurl
-from .bdc_images import (read_band_values, raster_medians, cube_items, LAYER_PROP as IMAGES_PROP,
+from .images import explain, request as bdc_request, vsicurl
+from .images import (read_band_values, raster_medians, cube_items, LAYER_PROP as IMAGES_PROP,
                          REFLECTANCE_SCALE)
 from qgis.core import (QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsGeometry, QgsProject,
                        QgsRasterLayer, QgsRectangle, Qgis)
