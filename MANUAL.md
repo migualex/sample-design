@@ -1,20 +1,5 @@
 # Manual do Sample Design
 
-Versão 0.8.7 · QGIS 3.40 a 4.x
-
-Coleta de amostras nos projetos atendidos pela API: Vegetação Secundária (Pantanal) e Não Floresta (Amazônia). As figuras usam o projeto Vegetação Secundária, com dados de demonstração; no Não Floresta mudam apenas as imagens, as camadas de referência e as classes.
-
-1. [Instalação](#1-instalação)
-2. [Login](#2-login)
-3. [Escolha da tarefa](#3-escolha-da-tarefa)
-4. [Área de trabalho](#4-área-de-trabalho)
-5. [Coleta](#5-coleta)
-6. [Abas Connect e Série temporal](#6-abas-connect-e-série-temporal)
-7. [Retomar e finalizar](#7-retomar-e-finalizar)
-8. [Auditoria](#8-auditoria)
-9. [Classes](#9-classes)
-10. [Rede interna do INPE](#10-rede-interna-do-inpe)
-
 ## 1. Instalação
 
 Desinstale a versão anterior, se houver, e instale o `.zip` em **Complementos → Gerenciar e Instalar Complementos → Instalar a partir do ZIP**. O ícone aparece na barra de ferramentas.
