@@ -4,7 +4,7 @@
 </h1>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/versão-0.87-F5A800" />
+  <img src="https://img.shields.io/badge/versão-0.8.7-F5A800" />
   <img src="https://img.shields.io/badge/QGIS-3.40%20a%204.x-589632?logo=qgis&logoColor=white" />
   <img src="https://img.shields.io/badge/licença-GPLv3-5A7080" />
 </p>

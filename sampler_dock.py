@@ -45,18 +45,15 @@ try:
     from .db_config import API_ADMINS
 except ImportError:
     API_ADMINS = []
-from .login_dialog import LoginDialog
-from .api_local  import PantanalVSApi, ApiError, geojson_to_wkt, now_iso
-from .api_endpoint import (ApiEndpointDialog, ApiEndpointWidget, apply_saved_endpoint,
-                           save_endpoint)
-from .bdc_images  import (load_tile_images, remove_images, IMAGE_YEARS, LAYER_PROP as IMAGES_PROP, DATE_PROP,
-                          best_aligned_composites, load_tile_composites,
-                          least_cloud_by_month, months_label, pick_label)
-from . import bdc_auth, terraclass, workers
-from .prodes_masks import (fetch_tile_mask, write_mask, style_mask, add_above_images, add_separate_masks, MASK_GROUP,
-                           remove_masks, MASK_PROP, MASK_VERSION)
-from .class_manager_dialog import ClassManagerDialog
-from .connect_nav import ConnectNav
+from .dialogs import LoginDialog, ClassManagerDialog
+from .api import (PantanalVSApi, ApiError, geojson_to_wkt, now_iso,
+                  ApiEndpointDialog, ApiEndpointWidget, apply_saved_endpoint, save_endpoint)
+from .images import (load_tile_images, remove_images, IMAGE_YEARS, LAYER_PROP as IMAGES_PROP, DATE_PROP,
+                     best_aligned_composites, load_tile_composites,
+                     least_cloud_by_month, months_label, pick_label, ConnectNav)
+from . import images, reference_layers, workers
+from .reference_layers import (fetch_tile_mask, write_mask, style_mask, add_above_images, add_separate_masks,
+                               MASK_GROUP, remove_masks, MASK_PROP, MASK_VERSION)
 from .time_series import TimeSeriesPanel
 from .validation_tab import ValidationPanel
 from .local_store import (
@@ -726,7 +723,7 @@ class SamplerDock(QDockWidget):
         self._refresh_ticks = 0
         self._syncing_classes = False
 
-        bdc_auth.load()   # BIG/BDC token and time limits of the remote images
+        images.load()   # BIG/BDC token and time limits of the remote images
         self.db = DBManager()
         self._plugin_dir = os.path.dirname(os.path.abspath(__file__))
 
@@ -740,7 +737,7 @@ class SamplerDock(QDockWidget):
         """TerraClass layers and their temporary files (and old clips next to the package)."""
         try:
             wp = getattr(self, 'work_package', None)
-            terraclass.cleanup(wp.path if wp is not None else None)
+            reference_layers.cleanup(wp.path if wp is not None else None)
         except Exception as e:
             self._log(f'Aviso ao limpar os arquivos do TerraClass: {e}')
 
@@ -1576,20 +1573,6 @@ class SamplerDock(QDockWidget):
         btn_clear_tile.setToolTip('Libera todas as células do tile e apaga as amostras dele na API. Não pode ser desfeito.')
         btn_clear_tile.setVisible(False)
         footer.addWidget(btn_clear_tile)
-        # auditors (audit mode) and administrators: reopen finished/locked cells to revisit
-        # them, keeping every sample
-        btn_reopen = QPushButton('Reabrir selecionadas')
-        btn_reopen.setStyleSheet(_BTN_ACT)
-        btn_reopen.setMinimumHeight(34)
-        btn_reopen.setToolTip('Reabre as células selecionadas para revisão. Nenhuma amostra é apagada.')
-        btn_reopen.setVisible(False)
-        footer.addWidget(btn_reopen)
-        btn_reopen_tile = QPushButton('Reabrir tile')
-        btn_reopen_tile.setStyleSheet(_BTN_ACT)
-        btn_reopen_tile.setMinimumHeight(34)
-        btn_reopen_tile.setToolTip('Reabre todas as células do tile para revisão. Nenhuma amostra é apagada.')
-        btn_reopen_tile.setVisible(False)
-        footer.addWidget(btn_reopen_tile)
         footer.addStretch()
         footer.addWidget(btn_back)
         footer.addWidget(btn_next)
@@ -1770,19 +1753,13 @@ class SamplerDock(QDockWidget):
                                  and hasattr(backend, 'reset_cell'))
         can_clear_tile0 = bool(self.is_admin and self._is_api_project()
                                and hasattr(backend, 'reset_tile_cells'))
-        can_reopen0 = bool((self.audit_mode or self.is_admin) and self._is_api_project()
-                           and hasattr(backend, 'reopen_cell'))
 
         def update_nav_state():
             disc = self._in_disciplina()
             admin_can_unlock = admin_can_unlock0 and not disc
             can_clear_tile = can_clear_tile0 and not disc
-            can_reopen = can_reopen0 and not disc
             idx = stack.currentIndex()
             chk_disc.setEnabled(idx == 0)          # the mode is fixed once the cells are listed
-            btn_reopen.setVisible(can_reopen and idx == 1)
-            btn_reopen_tile.setVisible(can_reopen and idx == 0)
-            btn_reopen_tile.setEnabled(get_selected_tile_name() is not None)
             btn_back.setEnabled(idx > 0)
             btn_admin_unlock.setVisible(admin_can_unlock and idx == 1)
             btn_clear_tile.setVisible(can_clear_tile and idx == 0)
@@ -1936,71 +1913,6 @@ class SamplerDock(QDockWidget):
 
         btn_clear_tile.clicked.connect(clear_selected_tile)
 
-        def reopen_cells(oids, title):
-            """Reopens the cells (no sample deleted); True if anything changed."""
-            if QMessageBox.question(
-                    dlg, title,
-                    (f'Reabrir {len(oids)} célula(s)?\n\n'
-                    '• auditorias finalizadas voltam para auditoria\n'
-                    '• bloqueios em andamento são liberados\n'
-                    '• nenhuma amostra é apagada'),
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
-                return False
-            linhas, mudou = [], False
-            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-            try:
-                for oid in oids:
-                    ok, msg = backend.reopen_cell(oid)
-                    mudou = mudou or ok
-                    linhas.append(f'• {oid}: {msg}')
-            finally:
-                QApplication.restoreOverrideCursor()
-            self._api_samples_cache = None
-            self._log(f'[{self.user_info["username"]}] reabrir células: ' + '; '.join(linhas))
-            QMessageBox.information(dlg, title, '\n'.join(linhas[:20]))
-            return mudou
-
-        def reopen_selected():
-            tile_name = self.pantanal_vs_current_tile
-            selecionadas = collect_selected_cells()
-            if not selecionadas:
-                QMessageBox.warning(dlg, 'Reabrir células', 'Selecione pelo menos uma célula.')
-                return
-            if reopen_cells(selecionadas, 'Reabrir células'):
-                try:
-                    populate_cells(tile_name)
-                except ApiError as e:
-                    QMessageBox.warning(dlg, 'Reabrir células', str(e))
-
-        btn_reopen.clicked.connect(reopen_selected)
-
-        def reopen_tile():
-            tile_name = get_selected_tile_name()
-            if not tile_name:
-                QMessageBox.warning(dlg, 'Reabrir tile', 'Selecione um tile.')
-                return
-            try:
-                oids = sorted({c['cell_oid'] for c in backend.get_grids_for_tile_with_status(tile_name)
-                               if c.get('finished_2') or c.get('analyst_2')
-                               or (c.get('analyst_1') and not c.get('finished_1'))})
-            except ApiError as e:
-                QMessageBox.warning(dlg, 'Reabrir tile', str(e))
-                return
-            if not oids:
-                QMessageBox.information(dlg, 'Reabrir tile',
-                                        f'O tile {tile_name} não tem células para reabrir.')
-                return
-            if reopen_cells(oids, 'Reabrir tile'):
-                try:
-                    tiles[:] = backend.get_pantanal_vs_tiles_with_status()
-                except ApiError as e:
-                    QMessageBox.warning(dlg, 'Reabrir tile', str(e))
-                refresh_tile_table(filter_tile_edit.text())
-                update_nav_state()
-
-        btn_reopen_tile.clicked.connect(reopen_tile)
-
         def go_back():
             set_header('Composição de Tarefa',
                        'Escolha o tile e as células da tarefa.')
@@ -2074,8 +1986,8 @@ class SamplerDock(QDockWidget):
             attrs['tile'] = tile
         if eco:
             attrs['ecoregion'] = eco
-        if self.audit_mode:
-            attrs['audit'] = username
+        # 'audit' is never filled on a new sample (also in audit mode): only when the
+        # auditor reclassifies a sample (audit + label_audit) or confirms it at the end
         attrs.update(self._vs_control_attrs(geom))
         return attrs
 
@@ -2240,12 +2152,12 @@ class SamplerDock(QDockWidget):
             project = QgsProject.instance()
             # layers restored with the workspace count only if their file still exists (the
             # clips live in a temporary folder deleted when QGIS or the package closes)
-            loaded = {lyr.customProperty(terraclass.TC_PROP) for lyr in project.mapLayers().values()
-                      if lyr.customProperty(terraclass.TC_PROP) is not None and lyr.isValid()
+            loaded = {lyr.customProperty(reference_layers.TC_PROP) for lyr in project.mapLayers().values()
+                      if lyr.customProperty(reference_layers.TC_PROP) is not None and lyr.isValid()
                       and os.path.exists(lyr.source())}
             if all(str(y) in loaded for y in years) and loaded <= {str(y) for y in years}:
                 return   # restored with the workspace (and no year that left the config)
-            terraclass.remove_layers()
+            reference_layers.remove_layers()
             tile_geom = None
             if self._layer_ok(self.tile_layer):
                 first = next(self.tile_layer.getFeatures(), None)
@@ -2257,24 +2169,24 @@ class SamplerDock(QDockWidget):
             QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             try:
                 avisos = []
-                faltam = {y: terraclass.tile_file(wp.path, y) for y in years
-                          if not os.path.exists(terraclass.tile_file(wp.path, y))}
-                _ok, errs = workers.run_wait({y: (terraclass.download_tile, y, tile_geom.asWkt(), p, avisos.append)
+                faltam = {y: reference_layers.tile_file(wp.path, y) for y in years
+                          if not os.path.exists(reference_layers.tile_file(wp.path, y))}
+                _ok, errs = workers.run_wait({y: (reference_layers.download_tile, y, tile_geom.asWkt(), p, avisos.append)
                                               for y, p in faltam.items()})
                 for msg in avisos:
                     self._log(msg)
                 for year in years:
-                    path = terraclass.tile_file(wp.path, year)
+                    path = reference_layers.tile_file(wp.path, year)
                     if year in errs:
                         self._log(f'Aviso: TerraClass {year} não pôde ser baixado ({errs[year]}).')
                         continue
-                    lyr = terraclass.raster_layer(path, year)
+                    lyr = reference_layers.raster_layer(path, year)
                     if lyr is not None:
                         layers.append(lyr)
             finally:
                 QApplication.restoreOverrideCursor()
             if layers:
-                terraclass.add_layers(layers, IMAGES_PROP)
+                reference_layers.add_layers(layers, IMAGES_PROP)
                 self._log(f'TerraClass {", ".join(l.name()[-4:] for l in layers)} carregado (desmarcado).')
         except Exception as e:
             self._log(f'Aviso: não foi possível carregar o TerraClass ({e}).')
@@ -2455,7 +2367,7 @@ class SamplerDock(QDockWidget):
         try:
             wp = WorkPackage(path)
             meta = {
-                'versao_plugin': '0.87',
+                'versao_plugin': '0.8.7',
                 'api_url': self.vs_api.client.base_url,
                 'username': username,
                 'nome_completo': self.user_info.get('nome_completo') or username,
@@ -2880,9 +2792,6 @@ class SamplerDock(QDockWidget):
                         v = QDate.fromString(str(v)[:10], 'yyyy-MM-dd')
                     feat.setAttribute(k, v)
                 status = STATUS_ENVIADA
-                if self.audit_mode and not p.get('audit'):
-                    feat.setAttribute('audit', username)  # same as fill_audit_for_cell
-                    status = STATUS_ALTERADA
                 feat.setAttribute('api_fid', fid)
                 feat.setAttribute('cell_oid', cell)
                 feat.setAttribute('sync_status', status)
@@ -3325,12 +3234,15 @@ class SamplerDock(QDockWidget):
         # audit: implicit agreement (label_audit = label), as in 0.69
         for layer in (self._api_layers() if self.audit_mode else []):
             i_la = layer.fields().indexOf('label_audit')
+            i_au = layer.fields().indexOf('audit')
             i_st = layer.fields().indexOf('sync_status')
             changes = {}
             for f in layer.getFeatures():
-                if (py_value(f['audit']) == username and py_value(f['label_audit']) is None
+                # the interpreter's samples of the audited cells not reclassified (the
+                # package holds only those cells); the auditor's own samples are left alone
+                if (py_value(f['audit']) in (None, username) and py_value(f['label_audit']) is None
                         and py_value(f['analyst']) != username):
-                    ch = {i_la: f['label']}
+                    ch = {i_la: f['label'], i_au: username}
                     if py_value(f['api_fid']) is not None:
                         ch[i_st] = STATUS_ALTERADA
                     changes[f.id()] = ch
@@ -5722,7 +5634,7 @@ class SamplerDock(QDockWidget):
 
         year = datetime.now().year
         prodes_str = f"{year-1}-{year}"
-        auditor_name = username if self.audit_mode else None
+        auditor_name = None   # a new sample never gets 'audit', also in audit mode
 
         if not self._is_api_project():
             canvas_crs = self.canvas.mapSettings().destinationCrs()
