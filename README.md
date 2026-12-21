@@ -4,74 +4,66 @@
 </h1>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/versão-0.8.7-F5A800" />
-  <img src="https://img.shields.io/badge/QGIS-3.40%20a%204.x-589632?logo=qgis&logoColor=white" />
-  <img src="https://img.shields.io/badge/licença-GPLv3-5A7080" />
+  <img src="https://img.shields.io/badge/version-0.8.7-F5A800" />
+  <img src="https://img.shields.io/badge/QGIS-4.2-589632?logo=qgis&logoColor=white" />
+  <img src="https://img.shields.io/badge/license-GPLv3-5A7080" />
 </p>
 
-Complemento do QGIS desenvolvido no Programa BiomasBR (INPE) para a coleta de amostras de uso e cobertura da terra usadas no treinamento de classificadores de séries temporais Sentinel-2 com o pacote [sits](https://e-sensing.github.io/sitsbook/). O complemento organiza a distribuição das tarefas entre analistas, a interpretação visual, a auditoria das amostras e o envio dos dados ao banco central do programa, garantindo que cada área seja interpretada uma única vez e que a autoria e a revisão de cada amostra fiquem registradas.
+Sample Design (SD) is a QGIS plugin developed by the BiomasBR Program (INPE) for collecting land use and land cover samples used to train Sentinel-2 time series classifiers with the [sits](https://e-sensing.github.io/sitsbook/) package. SD manages the distribution of tasks among analysts, visual interpretation, sample auditing and the upload of data to the program's central database, ensuring that each area is interpreted only once and that the authorship and review of every sample are recorded.
 
-# Instalação
+# Installation
 
-O complemento requer o QGIS 3.40 ou posterior, incluindo a série 4.x. Para instalar ou atualizar:
+SD requires QGIS 4.2. To install or update:
 
-1. Remova a versão anterior, se houver, em **Complementos → Gerenciar e Instalar Complementos → Instalados**.
-2. Em **Instalar a partir do ZIP**, selecione o arquivo `.zip` do complemento.
-3. Solicite à coordenação do projeto a sua chave de acesso pessoal.
+1. Remove any previous version under **Plugins → Manage and Install Plugins → Installed**.
+2. Under **Install from ZIP**, select the SD `.zip` file.
+3. Request your personal access key from the project coordination.
 
-# Documentação
+# Documentation
 
-O [manual](MANUAL.md) descreve o uso passo a passo, do login à finalização da tarefa e à auditoria. Cada etapa é ilustrada com capturas de tela do complemento.
+The [user manual](MANUAL.md) (in Portuguese) describes each step of SD, from login to task completion and auditing. Every step is illustrated with screenshots.
 
-# Metodologia
+# Methodology
 
-- **Unidade de trabalho:** células da grade de tiles do Brazil Data Cube (Ferreira *et al.*, 2020), bloqueadas em nome do analista até a finalização.
-- **Imagens:** composições Sentinel-2 do catálogo STAC do BDC, com a imagem de menor cobertura de nuvens em cada mês de referência.
-- **Amostras:** quadrados de 10 × 10 pixels (100 × 100 m) ou polígonos, coletados em escala igual ou maior que 1:10.000, fora da contramáscara do Prodes.
-- **Auditoria:** revisão por um segundo intérprete, que registra a classe corrigida sem apagar a original.
-- **Séries temporais:** mediana dos pixels de cada amostra, com suavização Savitzky-Golay opcional.
-- **Validação:** avaliação de acurácia de mapas segundo Olofsson *et al.* (2014).
+- **Work unit:** cells of the Brazil Data Cube tile grid (Ferreira *et al.*, 2020), locked to the analyst until the task is finished.
+- **Imagery:** Sentinel-2 color composites from the BDC STAC catalog, using the least cloudy image of each reference month.
+- **Samples:** 10 × 10 pixel squares (100 × 100 m) or polygons, collected at a scale of 1:10,000 or larger, outside the Prodes counter-mask.
+- **Auditing:** review by a second interpreter, who records the corrected class while keeping the original one.
+- **Time series:** median of the pixels within each sample, with optional Savitzky-Golay smoothing.
+- **Validation:** map accuracy assessment following Olofsson *et al.* (2014).
 
-# Arquitetura
+# Architecture
 
-O complemento se comunica com o servidor por uma API HTTPS. Diferentemente de sistemas institucionais como o TerraBrasilis, hospedados em servidores com domínio e IP fixos do INPE, o servidor de coleta é uma estação de trabalho sem endereço público, publicada pelo Tailscale Funnel em um endereço `*.ts.net` com certificado automático. Os analistas precisam apenas do QGIS e de uma chave de acesso.
+SD communicates with the server through an HTTPS API. Unlike institutional systems such as TerraBrasilis, which are hosted on servers with a fixed INPE domain and IP address, the collection server is a workstation without a public address, exposed through Tailscale Funnel at a `*.ts.net` address with an automatically managed certificate. Analysts only need QGIS and an access key.
 
-No servidor, as requisições passam por um controle de acesso, que guarda as chaves apenas como resumo SHA-256 e as separa em perfis de consulta, escrita e administração, e chegam ao pygeoapi, que publica um banco PostgreSQL/PostGIS local segundo o padrão OGC API – Features. O banco e o pygeoapi só aceitam conexões do próprio servidor, e cada gravação é replicada no banco central por gatilhos e `postgres_fdw`. No complemento, as amostras ficam em um pacote GeoPackage local e só são enviadas na finalização, o que permite interromper e retomar o trabalho sem conexão.
+On the server, requests go through an access control layer, which stores keys only as SHA-256 hashes and assigns them read, write or administration profiles, and then reach pygeoapi, which publishes a local PostgreSQL/PostGIS database following the OGC API – Features standard. The database and pygeoapi only accept connections from the server itself, and every write is replicated to the central database through triggers and `postgres_fdw`. On the analyst's side, samples are stored in a local GeoPackage and only uploaded when the task is finished, so work can be interrupted and resumed without a connection.
 
-| Projeto | Acesso | Imagens (R/G/B) |
+| Project | Access | Imagery (R/G/B) |
 |---|---|---|
-| Vegetação Secundária – Pantanal | API | jul–set de 2024, 2023 e 2022 (B08/B11/B04) |
-| Não Floresta – Amazônia | API | jul de 2026, 2025 e 2024 (B11/B08/B04) |
-| Prodes Amazônia e Pantanal | banco direto (rede interna do INPE) | — |
+| Secondary Vegetation – Pantanal | API | Jul–Sep of 2024, 2023 and 2022 (B08/B11/B04) |
+| Non-Forest – Amazon | API | Jul of 2026, 2025 and 2024 (B11/B08/B04) |
+| Prodes Amazon and Pantanal | direct database (INPE internal network) | — |
 
-# Estrutura do repositório
+# Repository structure
 
-- `sample_design.py`: registro do complemento no QGIS
-- `sampler_dock.py`: painel principal e ferramentas de coleta
-- `dialogs.py`: janelas de login, seleção de tarefa e finalização
-- `api.py`: cliente da API
-- `db_manager.py`, `db_config.py`: conexão direta e configuração dos projetos
-- `local_store.py`: pacote de trabalho GeoPackage
-- `images.py`, `reference_layers.py`: imagens do BDC e camadas do Prodes e TerraClass
-- `time_series.py`: aba de séries temporais
-- `validation_tab.py`, `accuracy.py`: validação de mapas
-- `workers.py`: tarefas em segundo plano
-- `figures/`: figuras do manual
+- `sample_design.py`: SD registration in QGIS
+- `sampler_dock.py`: main panel and collection tools
+- `dialogs.py`: login, task selection and completion dialogs
+- `api.py`: API client
+- `db_manager.py`, `db_config.py`: direct connection and project settings
+- `local_store.py`: GeoPackage work package
+- `images.py`, `reference_layers.py`: BDC imagery and Prodes and TerraClass layers
+- `time_series.py`: time series tab
+- `validation_tab.py`, `accuracy.py`: map validation
+- `workers.py`: background tasks
+- `figures/`: manual figures
 
-# Tecnologias
-
-QGIS · Python · PostgreSQL/PostGIS · pygeoapi · Tailscale · Brazil Data Cube
-
-# Referências
+# References
 
 FERREIRA, K. R. *et al.* Earth observation data cubes for Brazil: requirements, methodology and products. *Remote Sensing*, v. 12, n. 24, 4033, 2020.
 
 OLOFSSON, P. *et al.* Good practices for estimating area and assessing accuracy of land change. *Remote Sensing of Environment*, v. 148, p. 42–57, 2014.
 
-# Licença
+# License
 
-Distribuído sob a [GNU General Public License v3.0](LICENSE.txt). O código pode ser usado, modificado e redistribuído, desde que as versões derivadas mantenham a mesma licença.
-
-# Suporte
-
-Dúvidas, sugestões e problemas podem ser registrados na aba **Issues**. Questões sobre chaves de acesso e tarefas devem ser tratadas com a coordenação do projeto.
+Distributed under the [GNU General Public License v3.0](https://github.com/migualex/sample-design/blob/main/LICENSE.txt).
