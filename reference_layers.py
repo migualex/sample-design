@@ -17,7 +17,7 @@ Sections: prodes_masks, terraclass (merged in 0.8.7).
 # work offline. They are drawn as outlines only, as a visual reference over the images.
 #
 # A source is either an API collection (the NF layers are only published as shapefiles, so
-# criar_banco_nf.py loads them into the NF database and the API serves them by bbox) or a
+# setup_databases.py nf loads them into the NF database and the API serves them by bbox) or a
 # TerraBrasilis WFS layer ('workspace:layer').
 
 import json

@@ -833,6 +833,15 @@ class SamplerDock(QDockWidget):
         cfg = self._api_cfg() or {}
         return CAMPOS_API + list(cfg.get('campos', ()))
 
+    def _campo_ano(self):
+        """(column title, value) of the 'prodes' field: the project's own (VS: veg_sec, 2024)
+        or the Prodes period of the current year."""
+        cfg = (self._api_cfg() or {}).get('campo_ano')
+        if cfg:
+            return cfg
+        year = datetime.now().year
+        return 'prodes', f'{year-1}-{year}'
+
     def _connect_commit_signals(self, layer, connect=True):
         """(Dis)connects the signals that refresh the counters after the layer is saved."""
         if not self._layer_ok(layer):
@@ -1968,12 +1977,11 @@ class SamplerDock(QDockWidget):
         }
 
     def _vs_sample_attrs(self, geom, code, area, px, username, mode=None):
-        year = datetime.now().year
         mode = mode or self.get_draw_mode()
         attrs = {
             'label': code, 'analyst': username,
             'biome': sanitize_text(self.biome) if self.biome else '',
-            'date': QDate.currentDate(), 'prodes': f'{year-1}-{year}',
+            'date': QDate.currentDate(), 'prodes': self._campo_ano()[1],
             'area_m2': area, 'px_size': int(PIXEL_SIZE_M),
             'window_px': px if mode == 'square' else None,  # the window size only means something for squares
             'tipo_geom': DRAW_MODES.get(mode),
@@ -5044,7 +5052,12 @@ class SamplerDock(QDockWidget):
         else:
             hidden = {'area_m2', 'px_size', 'window_px', 'analyst', 'audit', 'label_audit'}
         options = {label: code for code, label, _ in self.classes}
+        titulo_ano = self._campo_ano()[0]
         for layer in self._sample_layers():
+            # the field stays 'prodes' (name of the API column); only its title changes
+            idx_ano = layer.fields().indexOf('prodes')
+            if idx_ano >= 0:
+                layer.setFieldAlias(idx_ano, '' if titulo_ano == 'prodes' else titulo_ano)
             cfg = layer.attributeTableConfig()
             columns = cfg.columns()
             for col in columns:
