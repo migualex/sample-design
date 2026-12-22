@@ -191,7 +191,9 @@ API_COLLECTIONS = {
 #   campos      extra sample fields of the samples collection
 #   max_scale   fixed maximum zoom (1:x)
 #   pacote      name of the package file: workspace_<pacote>_<tile>.gpkg
-#   imagens     'fixas' = July 28 of anos_imagens (default IMAGE_YEARS of bdc_images);
+#   campo_ano   (title, value) of the 'prodes' field in the attribute table; default
+#               ('prodes', '<year-1>-<year>')
+#   imagens    'fixas' = July 28 of anos_imagens (default IMAGE_YEARS of bdc_images);
 #               'mes_menor_nuvem' = composites of mes_imagens in anos_imagens, same 16-day
 #               slot every year, the one with the lowest total cloud cover;
 #               with meses_imagens (e.g. (7, 8, 9)) one image per month of each year,
@@ -213,10 +215,12 @@ API_PROJECTS = {
         # band composition of the VRT (R, G, B): the Pantanal team works in 8/11/4
         'composicao': ('B08', 'B11', 'B04'),
         'pacote': 'vs_pantanal',   # package file: workspace_vs_pantanal_<tile>.gpkg
-        # the samples are copied to biomas_amostras.veg_sec.vs_ptn_2024 (criar_banco_vs.py)
+        # the samples are copied to biomas_amostras.veg_sec.vs_ptn_2024 (setup_databases.py vs)
+        # 'prodes' field: shown as veg_sec, reference year 2024 (column veg_sec of vs_ptn_2024)
+        'campo_ano': ('veg_sec', '2024'),
         # visual reference only: Prodes Pantanal layers read from the API
         'mascara': {'ano': 2023, 'camadas': [
-            # TerraBrasilis Prodes Pantanal shapefiles loaded into the API (criar_banco_vs.py);
+            # TerraBrasilis Prodes Pantanal shapefiles loaded into the API (setup_databases.py vs);
             # the TerraBrasilis WFS was often slow or out of the air. Third item: False = all
             # years, True = up to 'ano', (first, last) = only those years
             ('ptn_ref_hidrografia', 'hidrografia_ptn', False),
@@ -244,7 +248,7 @@ API_PROJECTS = {
         'ano_prodes': 2026, 'imagens': 'mes_menor_nuvem', 'anos_imagens': (2026, 2025, 2024),
         'mes_imagens': 7,
         # visual reference only (outlines): TerraBrasilis non-forest layers, loaded into the
-        # NF database by criar_banco_nf.py and served by the API (they are not in the WFS)
+        # NF database by setup_databases.py nf and served by the API (they are not in the WFS)
         'mascara': {'ano': 2025, 'camadas': [
             # forest counter-mask (biome minus non-forest): black fill, alpha 150, drawn below
             ('nf_ref_contramascara', 'contramascara_floresta', False),
