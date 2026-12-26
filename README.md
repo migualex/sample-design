@@ -5,7 +5,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/version-0.8.7-F5A800" />
-  <img src="https://img.shields.io/badge/QGIS-4.2-589632?logo=qgis&logoColor=white" />
+  <img src="https://img.shields.io/badge/QGIS-3.44%20to%204.2-589632?logo=qgis&logoColor=white" />
   <img src="https://img.shields.io/badge/license-GPLv3-5A7080" />
 </p>
 
@@ -13,7 +13,7 @@ Sample Design (SD) is a QGIS plugin developed by the BiomasBR Program at INPE to
 
 ## Installation
 
-The plugin requires QGIS 4.2. To install or update:
+The plugin supports QGIS 3.44 to 4.2. To install or update:
 
 1. Remove any previous version under **Plugins → Manage and Install Plugins → Installed**.
 2. Under **Install from ZIP**, select the `.zip` file.
@@ -54,7 +54,7 @@ On the server, requests go through an access control layer, which stores keys on
 
 - `sample_design.py`: plugin registration in QGIS
 - `sampler_dock.py`: main panel and collection tools
-- `dialogs.py`: login, task selection and completion dialogs
+- `dialogs.py`: login and class management dialogs
 - `api.py`: API client
 - `db_manager.py`, `db_config.py`: direct connection and project settings
 - `local_store.py`: GeoPackage work package

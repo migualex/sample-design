@@ -15,12 +15,13 @@ import urllib.request
 from datetime import date, datetime
 
 from qgis.PyQt.QtCore import QDate, Qt, QTimer
-from qgis.PyQt.QtGui import QColor, QPalette
+from qgis.PyQt.QtGui import QColor
 from qgis.PyQt.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDateEdit, QGridLayout, QGroupBox, QHBoxLayout,
+    QCheckBox, QComboBox, QDateEdit, QGridLayout, QGroupBox, QHBoxLayout,
     QLabel, QListWidget, QListWidgetItem, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 from . import workers
+from .dialogs import detect_dark_theme
 from .images import explain, request as bdc_request, vsicurl
 from .images import (read_band_values, raster_medians, cube_items, LAYER_PROP as IMAGES_PROP,
                          REFLECTANCE_SCALE)
@@ -293,14 +294,9 @@ def coverage_attributes(coverage):
     return _attr_cache[coverage]
 
 
-def _dark():
-    app = QApplication.instance()
-    return bool(app) and app.palette().color(QPalette.ColorRole.Window).lightness() < 128
-
-
 def _theme_axes(fig, ax):
     """Chart colours that follow the QGIS light/dark theme."""
-    if _dark():
+    if detect_dark_theme():
         bg, fg, grid = '#2B2B2B', '#E8E8E8', '#555555'
     else:
         bg, fg, grid = '#FFFFFF', '#2D3142', '#CCCCCC'

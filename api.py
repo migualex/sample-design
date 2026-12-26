@@ -30,21 +30,8 @@ import time
 import urllib.parse
 from datetime import datetime, date
 
-try:
-    from . import db_config as _cfg
-except Exception:  # pragma: no cover - module tested standalone
-    _cfg = None
-
-API_LOCAL_URL = getattr(_cfg, 'API_LOCAL_URL', 'http://127.0.0.1:5000')
-API_TIMEOUT_S = getattr(_cfg, 'API_TIMEOUT_S', 20)
-API_PAGE_SIZE = getattr(_cfg, 'API_PAGE_SIZE', 1000)
-API_COLLECTIONS = getattr(_cfg, 'API_COLLECTIONS',
-                          {'amostras': 'output', 'tarefas': 'ptn_tasks', 'tiles': 'tiles_ptn'})
-API_PROJECTS = getattr(_cfg, 'API_PROJECTS', {})
-API_USER = getattr(_cfg, 'API_USER', '')
-API_PASSWORD = getattr(_cfg, 'API_PASSWORD', '')
-API_KEY = getattr(_cfg, 'API_KEY', '')
-API_CA_BUNDLE = getattr(_cfg, 'API_CA_BUNDLE', '')
+from .db_config import (API_LOCAL_URL, API_TIMEOUT_S, API_PAGE_SIZE, API_COLLECTIONS,
+                        API_USER, API_PASSWORD, API_KEY, API_CA_BUNDLE)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -107,6 +94,12 @@ def parse_datetime(value):
         except ValueError:
             continue
     return None
+
+
+def same_user(a, b):
+    """Same username, ignoring case and outer spaces (empty is never the same)."""
+    a, b = (a or '').strip().lower(), (b or '').strip().lower()
+    return bool(a) and a == b
 
 
 def _fmt_dt(value):
@@ -533,8 +526,8 @@ class ApiClient:
 # ═══════════════════════════════════════════════════════════════════════
 # Pantanal Secondary Vegetation backend over the API
 #
-# Same method names and return shapes as the DBManager equivalents, so the
-# task composition dialog (tile and cell selection) works unchanged.
+# Used by the task composition dialog (tile and cell selection), the work package
+# and the totals.
 # ═══════════════════════════════════════════════════════════════════════
 # values that put a ptn_tasks row back to "free" (interpretation / audit)
 FREE_1 = {'analyst_1': None, 'start_date_1': None, 'finished_1': False, 'end_date_1': None}
@@ -673,7 +666,7 @@ class PantanalVSApi:
         return sorted(t for t in tiles if t)
 
     def get_pantanal_vs_tiles_with_status(self):
-        """Same aggregation as DBManager.get_pantanal_vs_tiles_with_status."""
+        """Tiles with the aggregated status and dates of their cells."""
         agg = {}
         for f in self._scan_tasks():
             p = f.get('properties') or {}
@@ -854,9 +847,12 @@ class PantanalVSApi:
                  'finished_2': False, 'end_date_2': None},
                 guard=lambda p: (p.get('finished_1') is True
                                  and p.get('finished_2') in (False, None)
-                                 and p.get('analyst_2') in (None, '', auditor_username)))
+                                 and p.get('analyst_2') in (None, '', auditor_username)
+                                 # nobody audits their own interpretation
+                                 and not same_user(p.get('analyst_1'), auditor_username)))
             if not ok:
-                return False, 'Célula não disponível para auditoria.'
+                return False, ('Célula não disponível para auditoria '
+                               '(já auditada, em auditoria ou interpretada por você).')
             return True, None
         except ApiError as e:
             return False, str(e)
@@ -1248,8 +1244,6 @@ class PantanalVSApi:
 # (QgsSettings); none of it is written to the SQLite package.
 
 import ipaddress
-import json
-import urllib.parse
 
 from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtWidgets import (
@@ -1259,11 +1253,6 @@ from qgis.PyQt.QtWidgets import (
 from qgis.core import QgsSettings
 
 from . import workers
-
-try:
-    from .db_config import API_LOCAL_URL, API_KEY
-except Exception:  # pragma: no cover
-    API_LOCAL_URL, API_KEY = 'http://127.0.0.1:5000', ''
 
 _S_URL = 'SampleDesign/api/url'
 _S_RECENTES = 'SampleDesign/api/recentes'

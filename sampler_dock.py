@@ -23,8 +23,8 @@ from qgis.PyQt.QtWidgets import (
     QStackedWidget, QStyle
 )
 from qgis.PyQt.QtGui import (
-    QPixmap, QIcon, QColor, QBrush, QFont, QPalette,
-    QPainter, QPen, QPolygonF
+    QPixmap, QIcon, QColor, QBrush, QFont,
+    QPainter, QPen, QPolygonF, QTransform
 )
 
 from qgis.core import (
@@ -34,7 +34,7 @@ from qgis.core import (
     QgsCategorizedSymbolRenderer, QgsRendererCategory, QgsFillSymbol, QgsMarkerSymbol,
     QgsSingleSymbolRenderer, QgsEditorWidgetSetup,
     QgsGeometry, QgsFeatureRequest, QgsMapLayer, QgsCoordinateReferenceSystem,
-    QgsCoordinateTransform, QgsExpression, QgsDataSourceUri,
+    QgsCoordinateTransform, QgsExpression,
     QgsPointXY, QgsRectangle, QgsSettings, Qgis
 )
 from qgis.gui import QgsMapTool, QgsRubberBand
@@ -45,8 +45,9 @@ try:
     from .db_config import API_ADMINS
 except ImportError:
     API_ADMINS = []
-from .dialogs import LoginDialog, ClassManagerDialog
-from .api import (PantanalVSApi, ApiError, geojson_to_wkt, now_iso,
+from .dialogs import (LoginDialog, ClassManagerDialog, _DARK_THEME, C_BG, C_SURFACE, C_BORDER, C_TEXT, C_MUTED,
+                      C_BTN_HOVER, C_DISABLED_BG, C_DISABLED_TXT, C_STEEL, C_ROSE, C_LINK)
+from .api import (PantanalVSApi, ApiError, geojson_to_wkt, now_iso, same_user,
                   ApiEndpointDialog, ApiEndpointWidget, apply_saved_endpoint, save_endpoint)
 from .images import (load_tile_images, remove_images, IMAGE_YEARS, LAYER_PROP as IMAGES_PROP, DATE_PROP,
                      best_aligned_composites, load_tile_composites,
@@ -84,6 +85,9 @@ VS_LAYER_NAMES = (VS_LAYER_CELLS, VS_LAYER_TILE) + tuple(
 BDC_ALBERS = ('+proj=aea +lat_0=-12 +lon_0=-54 +lat_1=-2 +lat_2=-22 +x_0=5000000 '
               '+y_0=10000000 +ellps=GRS80 +units=m +no_defs')
 
+# a self-crossing outline is repaired when the loops dropped are at most this share of its area
+MAX_LOOP_SHARE = 0.05
+
 # drawing modes: radio label and tipo_geom value sent to the API
 DRAW_MODES = {'point': 'ponto', 'square': 'quadrado', 'polygon': 'poligono'}
 DEFAULT_DRAW_MODES = ('square', 'polygon')     # PostgreSQL projects
@@ -91,52 +95,23 @@ DEFAULT_DRAW_MODES = ('square', 'polygon')     # PostgreSQL projects
 # main tabs of the dock
 TAB_COLETA, TAB_IMAGENS, TAB_SERIE, TAB_VALIDACAO = 0, 1, 2, 3  # Coleta | Connect | Série temporal | Validação
 
-def _detect_dark_theme():
-    try:
-        app = QApplication.instance()
-        if app is None:
-            return False
-        return app.palette().color(QPalette.ColorRole.Window).lightness() < 128
-    except Exception:
-        return False
-
-_DARK_THEME = _detect_dark_theme()
-
+# colours used only by the dock (the shared ones come from dialogs.py)
 if _DARK_THEME:
-    C_BG      = '#2B2B2B'
-    C_SURFACE = '#363636'
-    C_BORDER  = '#4A4A4A'
-    C_TEXT    = '#E8E8E8'
-    C_MUTED   = '#A8A8A8'
     C_HEADER  = '#3A3A3A'   # table/list headers
     C_HOVER   = '#404850'   # light hover background
     C_BORDER_HOVER = '#6B7785'
-    C_BTN_HOVER = '#5B6B7A'  # outline buttons on hover
     C_BTN_PRESS = '#4A5866'
-    C_DISABLED_BG = '#3A3A3A'
-    C_DISABLED_TXT = '#7A7A7A'
     C_SCROLL = '#555555'
 else:
-    C_BG      = '#FAFBFC'
-    C_SURFACE = '#FFFFFF'
-    C_BORDER  = '#E8ECF0'
-    C_TEXT    = '#2D3142'
-    C_MUTED   = '#8A93A2'
     C_HEADER  = '#F5F7FA'
     C_HOVER   = '#F1F5FB'
     C_BORDER_HOVER = '#C5CDD8'
-    C_BTN_HOVER = '#2D3142'
     C_BTN_PRESS = '#1A1E2E'
-    C_DISABLED_BG = '#E2E8F0'
-    C_DISABLED_TXT = '#A0AEC0'
     C_SCROLL = '#D1D9E0'
 
 C_SAGE    = '#9BBFA8'
-C_STEEL   = '#7EB8D4'
 C_SAND    = '#C9B99A'
 C_SLATE   = '#A0AEC0'
-C_ROSE    = '#D4908A'
-C_LINK    = '#5B9BBF'
 C_OK      = '#16A34A'
 C_DANGER  = '#DC2626'
 
@@ -542,6 +517,39 @@ class PieChartWidget(QWidget):
         p.end()
 
 
+def metres_per_degree(lat):
+    """(metres per degree of longitude, metres per degree of latitude) at a latitude (GRS80)."""
+    e2, phi = 0.00669438002290, math.radians(lat)
+    w = 1 - e2 * math.sin(phi) ** 2
+    return (math.radians(6378137.0 / math.sqrt(w) * math.cos(phi)),
+            math.radians(6378137.0 * (1 - e2) / w ** 1.5))
+
+
+def clean_polygon(geom):
+    """
+    Valid polygon of an outline that crosses itself: the largest part, without the loops.
+    Returns (polygon, share of the area dropped); (None, 1.0) when no polygon is left.
+    """
+    if geom.isGeosValid():
+        return QgsGeometry(geom), 0.0
+    parts = []
+    for p in geom.makeValid().asGeometryCollection():
+        parts += p.asGeometryCollection() if p.isMultipart() else [p]
+    parts = sorted((p for p in parts if p.type() == Qgis.GeometryType.Polygon and p.area() > 0),
+                   key=lambda p: p.area())
+    if not parts:
+        return None, 1.0
+    return parts[-1], 1 - parts[-1].area() / sum(p.area() for p in parts)
+
+
+def polygon_area_m2(geom, src_crs):
+    """Area in EPSG:5880 (value of area_m2 of the polygons)."""
+    g, dst = QgsGeometry(geom), QgsCoordinateReferenceSystem('EPSG:5880')
+    if src_crs != dst:
+        g.transform(QgsCoordinateTransform(src_crs, dst, QgsProject.instance()))
+    return g.area()
+
+
 class _RotateFeatureMapTool(QgsMapTool):
     """
     Minimal re-implementation of QGIS's native 'Rotate Feature(s)' tool.
@@ -629,6 +637,22 @@ class _RotateFeatureMapTool(QgsMapTool):
 
         self.dock._log('Arraste para rotacionar as feições selecionadas e solte para aplicar.')
 
+    def _rotated(self, geom, delta):
+        """Copy rotated around the centre, keeping its shape in metres (a degree of longitude is
+        shorter than one of latitude, so a rotation in degrees would deform it)."""
+        k = 1.0
+        if self.layer.crs().isGeographic():
+            mx, my = metres_per_degree(self.center.y())
+            k = mx / my
+        t = QTransform.fromTranslate(self.center.x(), self.center.y())
+        t.scale(1 / k, 1)
+        t.rotate(-delta)       # same direction as QgsGeometry.rotate
+        t.scale(k, 1)
+        t.translate(-self.center.x(), -self.center.y())
+        g = QgsGeometry(geom)
+        g.transform(t)
+        return g
+
     def canvasMoveEvent(self, event):
         if not self.rotating or self.center is None:
             return
@@ -636,8 +660,7 @@ class _RotateFeatureMapTool(QgsMapTool):
         cur_angle = math.degrees(math.atan2(pt.y() - self.center.y(), pt.x() - self.center.x()))
         delta = cur_angle - self.start_angle
         for fid, g in self.orig_geoms.items():
-            geom = QgsGeometry(g)
-            geom.rotate(delta, self.center)
+            geom = self._rotated(g, delta)
             if fid in self.rubber_bands:
                 self.rubber_bands[fid].setToGeometry(geom, self.layer)
 
@@ -649,9 +672,7 @@ class _RotateFeatureMapTool(QgsMapTool):
         delta = cur_angle - self.start_angle
         layer = self.layer
         for fid, g in self.orig_geoms.items():
-            geom = QgsGeometry(g)
-            geom.rotate(delta, self.center)
-            layer.changeGeometry(fid, geom)
+            layer.changeGeometry(fid, self._rotated(g, delta))
         self.canvas.refresh()
         self.dock._log(f'Feição(ões) rotacionada(s) em {delta:.1f}°.')
         self._reset()
@@ -855,9 +876,6 @@ class SamplerDock(QDockWidget):
                     sig.disconnect(self._on_layer_edits_committed)
             except Exception:
                 pass
-
-    def _vs_backend(self):
-        return self.vs_api if self._is_api_project() else self.db
 
     def _request_login(self, kind='coleta'):
         """Login of a collection ('coleta') or validation ('validacao') session."""
@@ -1267,7 +1285,7 @@ class SamplerDock(QDockWidget):
         self._pantanal_vs_choose_tile()
 
     def _pantanal_vs_choose_tile(self):
-        backend = self._vs_backend()
+        backend = self.vs_api
         try:
             tiles = backend.get_pantanal_vs_tiles_with_status()
         except ApiError as e:
@@ -1712,6 +1730,8 @@ class SamplerDock(QDockWidget):
                 tip = f'Status: {status_text}\nResponsável: {responsavel}\nInício: {data_val}'
                 if c.get('area_nf_km2') is not None:
                     tip += f'\nÁrea de Não Floresta: {c["area_nf_km2"]:.1f} km²'
+                if self.audit_mode and same_user(c.get('analyst_1'), username):
+                    tip += '\nInterpretada por você: a auditoria deve ser feita por outra pessoa'
                 item.setToolTip(tip)
                 list_widget.addItem(item)
                 item.setSelected(pre_checked)
@@ -1798,6 +1818,17 @@ class SamplerDock(QDockWidget):
             if not selected:
                 QMessageBox.warning(dlg, 'Atenção', 'Selecione pelo menos uma célula.')
                 return
+            if self.audit_mode and not disciplina:
+                # checked before the package and the locks: nobody audits their own work
+                proprias = [c['cell_oid'] for c in current_cells
+                            if c['cell_oid'] in selected and same_user(c.get('analyst_1'), username)]
+                if proprias:
+                    QMessageBox.warning(
+                        dlg, 'Auditoria',
+                        'Você não pode auditar células que você interpretou:\n'
+                        f'{", ".join(proprias)}\n\n'
+                        'Desmarque essas células. A auditoria delas deve ser feita por outra pessoa.')
+                    return
 
             pacote = (None, False, None)
             if self._is_api_project():
@@ -1850,21 +1881,16 @@ class SamplerDock(QDockWidget):
                 self.lbl_grade_info.setText(f'Tile: {tile_name}  |  Células: {", ".join(selected)}')
             self.pantanal_vs_cell_interpreters = interpreters
 
-            if self._is_api_project():
-                # create/resume the SQLite package and load cells, tile and samples
-                ok_pkg, err_pkg = self._vs_open_work_package(tile_name, selected,
-                                                             pacote[0], pacote[1], pacote[2])
-                if not ok_pkg:
-                    QMessageBox.critical(dlg, 'Pacote SQLite',
-                                         f'Não foi possível preparar o pacote local:\n{err_pkg}')
-                    return
+            # create/resume the SQLite package and load cells, tile and samples
+            ok_pkg, err_pkg = self._vs_open_work_package(tile_name, selected,
+                                                         pacote[0], pacote[1], pacote[2])
+            if not ok_pkg:
+                QMessageBox.critical(dlg, 'Pacote SQLite',
+                                     f'Não foi possível preparar o pacote local:\n{err_pkg}')
+                return
             self.btn_finish_work.setVisible(True)
             self.btn_select_grade.setEnabled(False)
-            if self._is_api_project():
-                self._vs_zoom_to_tile()
-            else:
-                self.canvas.zoomScale(self.max_scale)
-                self._add_grid_boundary_layer(tile_name, selected)
+            self._vs_zoom_to_tile()
             dlg.accept()
             self._log(f'Células selecionadas (doutorado, sem bloqueio): {selected}' if disciplina
                       else f'Células bloqueadas: {selected}')
@@ -2947,8 +2973,36 @@ class SamplerDock(QDockWidget):
         self._vs_update_pacote_label()
         return (not erros), msg
 
+    def _vs_repair_layer(self, layer):
+        """Repairs the outlines that cross themselves among the samples about to be sent (vertices
+        edited in QGIS or drawn before this check), with their area_m2. Returns the ids of those
+        that need the analyst: they are not sent."""
+        geoms, attrs, ruins = {}, {}, []
+        i_area = layer.fields().indexOf('area_m2')
+        for f in layer.getFeatures():
+            if py_value(f['api_fid']) is not None and py_value(f['sync_status']) != STATUS_ALTERADA:
+                continue
+            g = f.geometry()
+            if g.type() != Qgis.GeometryType.Polygon or g.isGeosValid():
+                continue
+            novo, perda = clean_polygon(g)
+            if novo is None or perda > MAX_LOOP_SHARE:
+                ruins.append(f.id())
+                continue
+            geoms[f.id()] = novo
+            if i_area >= 0:
+                attrs[f.id()] = {i_area: polygon_area_m2(novo, layer.crs())}
+        if geoms:
+            layer.dataProvider().changeGeometryValues(geoms)
+            layer.dataProvider().changeAttributeValues(attrs)
+            self._log(f'{len(geoms)} contorno(s) que cruzavam eles mesmos foram corrigidos antes do envio.')
+        return ruins
+
     def _vs_push_layer(self, layer, defaults, erros):
         """POST/PUT the pending samples of one layer. Returns (sent, updated, api_offline)."""
+        ruins = self._vs_repair_layer(layer)
+        erros.extend(f'Amostra {fid} não enviada: o contorno cruza ele mesmo. Corrija os vértices ou '
+                     'apague a amostra e desenhe de novo.' for fid in ruins)
         enviadas = atualizadas = 0
         offline = False
         fields = layer.fields()
@@ -2959,7 +3013,7 @@ class SamplerDock(QDockWidget):
         for f in layer.getFeatures():
             api_fid = py_value(f['api_fid'])
             status = py_value(f['sync_status'])
-            if api_fid is not None and status != STATUS_ALTERADA:
+            if (api_fid is not None and status != STATUS_ALTERADA) or f.id() in ruins:
                 continue
             payload = self._vs_feature_payload(f, defaults)
             ch = {}
@@ -3725,98 +3779,10 @@ class SamplerDock(QDockWidget):
                 disagree += 1
         return total, agree, disagree
 
-    def _add_grid_boundary_layer(self, tile_name, cell_ids=None):
-        self._remove_layers_named(*VS_LAYER_NAMES)
-        params = self.db._get_project_conn_params(VS_BIOME, VS_PROJECT)
-
-        uri_cells = QgsDataSourceUri()
-        uri_cells.setConnection(params['host'], str(params['port']),
-                                params['dbname'], params['user_user'], params['user_pass'])
-        if cell_ids:
-            cells_str = ', '.join(_sql_str(c) for c in cell_ids)
-            filter_cells = f"cell_oid IN ({cells_str})"
-        else:
-            filter_cells = f"tile_2 = {_sql_str(tile_name)}"
-        uri_cells.setDataSource('public', 'ptn_tasks', 'geom', filter_cells, 'cell_oid')
-        uri_cells.setParam('srid', '4674')
-        layer_cells = QgsVectorLayer(uri_cells.uri(False), VS_LAYER_CELLS, 'postgres')
-        if layer_cells.isValid():
-            symbol_cells = QgsFillSymbol.createSimple({
-                'color': '0,0,0,0',
-                'outline_color': '0,255,0',
-                'outline_width': '0.8',
-                'style': 'no'
-            })
-            layer_cells.setRenderer(QgsSingleSymbolRenderer(symbol_cells))
-            QgsProject.instance().addMapLayer(layer_cells)
-            self._log('Camada de células adicionada.')
-        else:
-            self._log('Falha ao carregar camada de células.')
-
-        uri_tile = QgsDataSourceUri()
-        uri_tile.setConnection(params['host'], str(params['port']),
-                               params['dbname'], params['user_user'], params['user_pass'])
-        uri_tile.setDataSource('public', 'tiles_ptn', 'geom', f"tile = {_sql_str(tile_name)}", 'tile')
-        uri_tile.setParam('srid', '4674')
-        layer_tile = QgsVectorLayer(uri_tile.uri(False), VS_LAYER_TILE, 'postgres')
-        if layer_tile.isValid():
-            symbol = QgsFillSymbol.createSimple({
-                'color': '0,0,0,0',
-                'outline_color': '255,0,0',
-                'outline_width': '0.8',
-                'style': 'no'
-            })
-            layer_tile.setRenderer(QgsSingleSymbolRenderer(symbol))
-            QgsProject.instance().addMapLayer(layer_tile)
-            self._log('Camada do tile adicionada.')
-        else:
-            self._log('Falha ao carregar camada do tile.')
-
     def _finish_work(self):
         if not self.pantanal_vs_locked_cells:
             return
-        if self._is_api_project():
-            return self._vs_finish_work()
-        reply = QMessageBox.question(
-            self, 'Finalizar trabalho',
-            'Deseja realmente finalizar o trabalho e liberar as células?',
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        )
-        if reply == QMessageBox.StandardButton.Yes:
-            username = self.user_info['username']
-            for oid in self.pantanal_vs_locked_cells:
-                if self.audit_mode:
-                    interpreter = self.audit_interpreter
-                    if not interpreter:
-                        interpreter = self.db.get_cell_analyst(oid)
-                    if not interpreter:
-                        self._log(f'Erro: intérprete não encontrado para célula {oid}')
-                        continue
-                    ok, err = self.db.finish_audit(oid, username, interpreter)
-                    if not ok:
-                        self._log(f'Erro ao finalizar auditoria de {oid}: {err}')
-                else:
-                    ok, err = self.db.unlock_cell(oid, username)
-                    if not ok:
-                        self._log(f'Erro ao finalizar célula {oid}: {err}')
-
-            self.pantanal_vs_locked_cells = []
-            self.pantanal_vs_locked_cell_geoms = []
-            self.audit_interpreter = None
-            self.lbl_grade_info.setText('Nenhuma célula selecionada')
-            self.btn_finish_work.setVisible(False)
-            self.btn_select_grade.setEnabled(True)
-
-            self._remove_layers_named(*VS_LAYER_NAMES)
-            if self._layer_ok(self.layer):
-                QgsProject.instance().removeMapLayer(self.layer)
-                self.layer = None
-                self.layer_id = None
-
-            self.canvas.refresh()
-            self._log('Trabalho finalizado. Células liberadas.')
-            self._sync_counts(username)
-            self._refresh_filtros()
+        self._vs_finish_work()
 
     def _build_ui(self):
         root = QWidget()
@@ -5608,6 +5574,13 @@ class SamplerDock(QDockWidget):
         if self._is_api_project() and mode != 'square':
             # the SQLite package is stored in EPSG:4674 (same SRID as the API table)
             geom = self._vs_to_4674(geom)
+        if mode == 'polygon' and not geom.isGeosValid():
+            geom, perda = clean_polygon(geom)
+            if geom is None or perda > MAX_LOOP_SHARE:
+                QMessageBox.warning(self, 'Coleta', 'O contorno do polígono cruza ele mesmo. '
+                                                    'A amostra não foi salva: desenhe de novo.')
+                return False
+            self._log('O contorno cruzava ele mesmo: o laço foi removido.')
         if self._is_api_project():
             if not self.pantanal_vs_locked_cells:
                 self._log('Selecione uma célula antes de coletar.')
@@ -5631,16 +5604,11 @@ class SamplerDock(QDockWidget):
         elif mode == 'square':
             area = (px * PIXEL_SIZE_M) ** 2
         else:
-            geom_copy = QgsGeometry(geom)
             src_crs = (QgsCoordinateReferenceSystem('EPSG:4674') if self._is_api_project()
                        else self.canvas.mapSettings().destinationCrs())
             if not src_crs.isValid():
                 src_crs = QgsCoordinateReferenceSystem('EPSG:4674')
-            dest_crs = QgsCoordinateReferenceSystem('EPSG:5880')
-            if src_crs != dest_crs:
-                tr = QgsCoordinateTransform(src_crs, dest_crs, QgsProject.instance())
-                geom_copy.transform(tr)
-            area = geom_copy.area()
+            area = polygon_area_m2(geom, src_crs)
             if area <= 0:
                 self._log('Área do polígono inválida (zero ou negativa).')
                 return False
