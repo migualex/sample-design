@@ -2,7 +2,9 @@
 # Created by Miguel Alexandre da Cunha
 
 # Host, users and passwords of the PostgreSQL servers live in db_secrets.py, which is not
-# versioned (template: db_secrets.example.py) and goes only in the zip given to the analysts.
+# versioned and goes only in the zip given to the analysts. To create one, copy the blank
+# values below (DB_HOST to DB_USER_PASS) and fill them in, plus BDC_TOKEN, the personal access token
+# of the BIG/BDC platform (https://data.inpe.br/docs/autenticacao/).
 # Without it the plugin has no database and works in API mode only.
 DB_HOST = ''
 DB_PORT = 5432
@@ -14,18 +16,10 @@ DB_ADMIN_PASS = ''
 DB_USER_USER = ''
 DB_USER_PASS = ''
 
-# Pantanal Vegetação Secundária database
-PTN_DB = {'host': '', 'port': 5432, 'dbname': 'vs_pantanal',
-          'admin_user': '', 'admin_pass': '', 'user_user': '', 'user_pass': ''}
-
 try:
     from .db_secrets import *  # noqa: F401,F403
 except ImportError:
     pass
-
-DATABASE_CONFIG = {
-    ('Pantanal', 'Vegetação Secundária'): PTN_DB,
-}
 
 BIOMAS = {
     'Amazônia': 'Amazônia',

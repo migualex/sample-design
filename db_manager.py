@@ -2,7 +2,6 @@
 # Created by Miguel Alexandre da Cunha
 
 import hashlib
-import json
 import re
 import threading
 from datetime import datetime, timedelta
@@ -23,7 +22,7 @@ from .db_config import (
     DB_ADMIN_USER, DB_ADMIN_PASS,
     DB_USER_USER, DB_USER_PASS,
     BIOMAS, CLASSES_POR_BIOMA,
-    DATABASE_CONFIG, VALIDACAO_CAMADAS,
+    VALIDACAO_CAMADAS,
 )
 
 
@@ -187,12 +186,6 @@ class DBManager:
             'tiles': ('public', 'tiles_ptn'),
             'subregioes': ('public', 'subregioes_ptn'),
         },
-        ('Pantanal', 'Vegetação Secundária'): {
-            'schema': 'vs_2024',
-            'table': 'output',
-            'tiles': ('public', 'tiles_ptn'),
-            'subregioes': None,
-        },
     }
 
     def __init__(self):
@@ -223,21 +216,13 @@ class DBManager:
         return self._connect(DB_HOST, DB_PORT, DB_NAME, DB_ADMIN_USER, DB_ADMIN_PASS)
 
     def _get_project_conn_params(self, biome, project_type):
-        return DATABASE_CONFIG.get((biome, project_type),
-                                   {'host': DB_HOST, 'port': DB_PORT,
-                                    'dbname': DB_NAME,
-                                    'admin_user': DB_ADMIN_USER,
-                                    'admin_pass': DB_ADMIN_PASS,
-                                    'user_user': DB_USER_USER,
-                                    'user_pass': DB_USER_PASS})
+        return {'host': DB_HOST, 'port': DB_PORT, 'dbname': DB_NAME,
+                'admin_user': DB_ADMIN_USER, 'admin_pass': DB_ADMIN_PASS,
+                'user_user': DB_USER_USER, 'user_pass': DB_USER_PASS}
 
     def _project_admin_conn(self, biome, project_type):
         p = self._get_project_conn_params(biome, project_type)
         return self._connect(p['host'], p['port'], p['dbname'], p['admin_user'], p['admin_pass'])
-
-    def _project_user_conn(self, biome, project_type):
-        p = self._get_project_conn_params(biome, project_type)
-        return self._connect(p['host'], p['port'], p['dbname'], p['user_user'], p['user_pass'])
 
     # ------------------------------------------------------------------ validation
     _TASK_COLS = ('analyst_1', 'start_date_1', 'finished_1', 'end_date_1',
@@ -408,9 +393,6 @@ class DBManager:
             """)
 
             for (biome, project), config in self.SCHEMA_MAP.items():
-                if (biome, project) in DATABASE_CONFIG:
-                    continue
-
                 schema = config['schema']
                 table = config['table']
                 tiles_schema, tiles_table = config['tiles']
@@ -533,384 +515,6 @@ class DBManager:
         except Exception as e:
             conn.rollback()
             raise e
-        finally:
-            cur.close()
-            conn.close()
-
-    def ensure_pantanal_vs_tables(self):
-        """Creates ptn_tasks if needed and adds missing columns."""
-        conn = self._project_admin_conn('Pantanal', 'Vegetação Secundária')
-        cur = conn.cursor()
-        try:
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS public.ptn_tasks (
-                    cell_oid      VARCHAR(150) PRIMARY KEY,
-                    tile_2        VARCHAR(150),
-                    analyst_1     VARCHAR(100),
-                    start_date_1  DATE,
-                    finished_1    BOOLEAN DEFAULT FALSE,
-                    end_date_1    DATE,
-                    analyst_2     VARCHAR(100),
-                    start_date_2  DATE,
-                    finished_2    BOOLEAN DEFAULT FALSE,
-                    end_date_2    DATE,
-                    new_col       TEXT
-                );
-            """)
-            # older tables may lack some columns
-            colunas = {
-                'tile_2': 'VARCHAR(150)',
-                'analyst_1': 'VARCHAR(100)', 'start_date_1': 'DATE',
-                'finished_1': 'BOOLEAN DEFAULT FALSE', 'end_date_1': 'DATE',
-                'analyst_2': 'VARCHAR(100)', 'start_date_2': 'DATE',
-                'finished_2': 'BOOLEAN DEFAULT FALSE', 'end_date_2': 'DATE',
-            }
-            for col, col_type in colunas.items():
-                cur.execute(f"ALTER TABLE public.ptn_tasks ADD COLUMN IF NOT EXISTS {col} {col_type};")
-
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_ptn_tasks_tile2 ON public.ptn_tasks(tile_2);")
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_ptn_tasks_analyst1 ON public.ptn_tasks(analyst_1);")
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_ptn_tasks_finished1 ON public.ptn_tasks(finished_1);")
-
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS vs_2024.output_backup (LIKE vs_2024.output INCLUDING ALL);
-            """)
-
-            conn.commit()
-        except Exception as e:
-            conn.rollback()
-            raise e
-        finally:
-            cur.close()
-            conn.close()
-
-    def get_pantanal_vs_tiles(self):
-        """Tile names available in ptn_tasks."""
-        conn = self._project_admin_conn('Pantanal', 'Vegetação Secundária')
-        cur = conn.cursor()
-        try:
-            cur.execute("SELECT DISTINCT tile_2 FROM public.ptn_tasks WHERE tile_2 IS NOT NULL ORDER BY tile_2")
-            return [r[0] for r in cur.fetchall()]
-        except Exception:
-            return []
-        finally:
-            cur.close()
-            conn.close()
-
-    def get_pantanal_vs_tiles_with_status(self):
-        """Tiles with aggregated status and dates."""
-        conn = self._project_admin_conn('Pantanal', 'Vegetação Secundária')
-        cur = conn.cursor()
-        try:
-            cur.execute("""
-                SELECT
-                    tile_2,
-                    COUNT(*) AS total_cells,
-                    COUNT(*) FILTER (WHERE analyst_1 IS NOT NULL AND finished_1 = FALSE) AS locked,
-                    COUNT(*) FILTER (WHERE finished_1 = TRUE) AS finished,
-                    MIN(start_date_1) AS min_start1,
-                    MAX(end_date_1) AS max_end1,
-                    MIN(start_date_2) AS min_start2,
-                    MAX(end_date_2) AS max_end2,
-                    MAX(analyst_2) AS any_analyst2,
-                    BOOL_OR(finished_2) AS any_finished2,
-                    MIN(analyst_1) FILTER (WHERE analyst_1 IS NOT NULL AND finished_1 = FALSE) AS locked_analyst,
-                    MIN(analyst_1) FILTER (WHERE finished_1 = TRUE) AS finished_analyst
-                FROM public.ptn_tasks
-                WHERE tile_2 IS NOT NULL
-                GROUP BY tile_2
-                ORDER BY tile_2
-            """)
-            rows = cur.fetchall()
-            results = []
-            for r in rows:
-                tile = r[0]
-                locked = r[2] if r[2] else 0
-                finished = r[3] if r[3] else 0
-                if locked == 0 and finished == 0:
-                    status = 'free'
-                    analyst = ''
-                elif locked > 0:
-                    status = 'locked'
-                    analyst = r[10] or ''
-                else:
-                    status = 'finished'
-                    analyst = r[11] or ''
-                start1 = r[4].strftime('%Y-%m-%d %H:%M') if r[4] else ''
-                end1 = r[5].strftime('%Y-%m-%d %H:%M') if r[5] else ''
-                start2 = r[6].strftime('%Y-%m-%d %H:%M') if r[6] else ''
-                end2 = r[7].strftime('%Y-%m-%d %H:%M') if r[7] else ''
-                auditor = r[8] or ''
-                finished2 = r[9] if r[9] else False
-
-                results.append({
-                    'tile': tile,
-                    'status': status,
-                    'analyst': analyst,
-                    'start_date_1': start1,
-                    'end_date_1': end1,
-                    'start_date_2': start2,
-                    'end_date_2': end2,
-                    'analyst_2': auditor,
-                    'finished_2': finished2,
-                })
-            return results
-        except Exception as e:
-            print(f'Erro em get_pantanal_vs_tiles_with_status: {e}')
-            return []
-        finally:
-            cur.close()
-            conn.close()
-
-    def get_grids_for_tile_with_status(self, tile_name):
-        """Cells of a tile with interpretation and audit status."""
-        conn = self._project_user_conn('Pantanal', 'Vegetação Secundária')
-        cur = conn.cursor()
-        try:
-            cur.execute("""
-                SELECT cell_oid,
-                    analyst_1, start_date_1, finished_1, end_date_1,
-                    analyst_2, start_date_2, finished_2, end_date_2
-                FROM public.ptn_tasks
-                WHERE tile_2 = %s
-                ORDER BY cell_oid
-            """, (tile_name,))
-            rows = cur.fetchall()
-        finally:
-            cur.close()
-            conn.close()
-        return [
-            {
-                'cell_oid': r[0],
-                'analyst_1': r[1],
-                'start_date_1': r[2],
-                'finished_1': r[3],
-                'end_date_1': r[4],
-                'analyst_2': r[5],
-                'start_date_2': r[6],
-                'finished_2': r[7],
-                'end_date_2': r[8],
-            }
-            for r in rows
-        ]
-
-    def get_cell_analyst(self, cell_oid):
-        """Interpreter (analyst_1) of the cell."""
-        conn = self._project_user_conn('Pantanal', 'Vegetação Secundária')
-        cur = conn.cursor()
-        try:
-            cur.execute("SELECT analyst_1 FROM public.ptn_tasks WHERE cell_oid = %s", (cell_oid,))
-            row = cur.fetchone()
-        finally:
-            cur.close()
-            conn.close()
-        return row[0] if row else None
-
-    def lock_cell(self, cell_oid, username):
-        """Locks a cell for interpretation (analyst_1, start_date_1)."""
-        conn = self._project_user_conn('Pantanal', 'Vegetação Secundária')
-        cur = conn.cursor()
-        try:
-            cur.execute("""
-                UPDATE public.ptn_tasks
-                SET analyst_1 = %s,
-                    start_date_1 = CURRENT_TIMESTAMP,
-                    finished_1 = FALSE,
-                    end_date_1 = NULL
-                WHERE cell_oid = %s
-                AND (analyst_1 IS NULL OR analyst_1 = %s)
-                AND finished_1 IS NOT TRUE
-                RETURNING cell_oid
-            """, (username, cell_oid, username))
-            if cur.fetchone() is None:
-                conn.rollback()
-                return False, "Célula já ocupada ou não disponível."
-            conn.commit()
-            return True, None
-        except Exception as e:
-            conn.rollback()
-            return False, str(e)
-        finally:
-            cur.close()
-            conn.close()
-
-    def unlock_cell(self, cell_oid, username):
-        """Finishes interpretation (finished_1, end_date_1)."""
-        conn = self._project_user_conn('Pantanal', 'Vegetação Secundária')
-        cur = conn.cursor()
-        try:
-            cur.execute("""
-                UPDATE public.ptn_tasks
-                SET finished_1 = TRUE,
-                    end_date_1 = CURRENT_TIMESTAMP
-                WHERE cell_oid = %s
-                AND analyst_1 = %s
-                AND finished_1 IS NOT TRUE
-            """, (cell_oid, username))
-            conn.commit()
-            return True, None
-        except Exception as e:
-            conn.rollback()
-            return False, str(e)
-        finally:
-            cur.close()
-            conn.close()
-
-    def lock_cell_for_audit(self, cell_oid, auditor_username):
-        """Locks an interpreted cell (finished_1 = TRUE) for audit."""
-        conn = self._project_user_conn('Pantanal', 'Vegetação Secundária')
-        cur = conn.cursor()
-        try:
-            cur.execute("""
-                UPDATE public.ptn_tasks
-                SET analyst_2 = %s,
-                    start_date_2 = CURRENT_TIMESTAMP,
-                    finished_2 = FALSE,
-                    end_date_2 = NULL
-                WHERE cell_oid = %s
-                AND finished_1 = TRUE
-                AND (finished_2 IS FALSE OR finished_2 IS NULL)
-                AND (analyst_2 IS NULL OR analyst_2 = %s)
-                RETURNING cell_oid
-            """, (auditor_username, cell_oid, auditor_username))
-            if cur.fetchone() is None:
-                conn.rollback()
-                return False, "Célula não disponível para auditoria."
-            conn.commit()
-            return True, None
-        except Exception as e:
-            conn.rollback()
-            return False, str(e)
-        finally:
-            cur.close()
-            conn.close()
-
-    def finish_audit(self, cell_oid, auditor_username, interpreter_username):
-        """
-        Finishes the cell audit: copies label to label_audit where empty (implicit
-        agreement) and sets finished_2/end_date_2.
-        """
-        config = self._get_config('Pantanal', 'Vegetação Secundária')
-        schema = config['schema']
-        table  = config['table']
-
-        conn_admin = self._project_admin_conn('Pantanal', 'Vegetação Secundária')
-        cur = conn_admin.cursor()
-        try:
-            # implicit agreement: label_audit = label (and audit = auditor) on the
-            # interpreter's samples of the cell that were not reclassified
-            cur.execute(f"""
-                UPDATE {schema}.{table} AS a
-                SET label_audit = a.label, audit = %s
-                FROM public.ptn_tasks AS g
-                WHERE g.cell_oid = %s
-                AND ST_Intersects(a.geom, g.geom)
-                AND a.analyst = %s
-                AND (a.audit IS NULL OR a.audit = %s)
-                AND a.label_audit IS NULL
-            """, (auditor_username, cell_oid, interpreter_username, auditor_username))
-
-            cur.execute("""
-                UPDATE public.ptn_tasks
-                SET finished_2 = TRUE,
-                    end_date_2 = CURRENT_TIMESTAMP
-                WHERE cell_oid = %s
-                AND analyst_2 = %s
-                AND finished_1 = TRUE
-                AND finished_2 IS NOT TRUE
-            """, (cell_oid, auditor_username))
-
-            conn_admin.commit()
-            return True, None
-        except Exception as e:
-            conn_admin.rollback()
-            return False, str(e)
-        finally:
-            cur.close()
-            conn_admin.close()
-
-    def fill_audit_for_cell(self, cell_oid, auditor_username, interpreter_username):
-        """
-        No longer pre-fills 'audit' when the audit starts: 'audit' is filled only when
-        the auditor reclassifies a sample or confirms it when finishing (finish_audit).
-        """
-        return True
-
-    def admin_reset_cell(self, cell_oid):
-        """Admin: fully resets a cell (analysts, dates, flags)."""
-        conn = self._project_admin_conn('Pantanal', 'Vegetação Secundária')
-        cur = conn.cursor()
-        try:
-            cur.execute("""
-                UPDATE public.ptn_tasks
-                SET analyst_1 = NULL, start_date_1 = NULL, finished_1 = FALSE, end_date_1 = NULL,
-                    analyst_2 = NULL, start_date_2 = NULL, finished_2 = FALSE, end_date_2 = NULL
-                WHERE cell_oid = %s
-            """, (cell_oid,))
-            conn.commit()
-            return True
-        except Exception as e:
-            conn.rollback()
-            return False
-        finally:
-            cur.close()
-            conn.close()
-
-    def get_cell_geom(self, cell_oid):
-        """Cell geometry as WKT (or None)."""
-        conn = self._project_admin_conn('Pantanal', 'Vegetação Secundária')
-        cur = conn.cursor()
-        try:
-            cur.execute("SELECT ST_AsText(geom) FROM public.ptn_tasks WHERE cell_oid = %s", (cell_oid,))
-            row = cur.fetchone()
-            return row[0] if row else None
-        except Exception:
-            return None
-        finally:
-            cur.close()
-            conn.close()
-
-    def get_cell_bounds_for_tile(self, tile_name):
-        """
-        Bounding box and outer ring of each cell of a tile (only for the selection
-        preview, which draws the ring in the grid projection so cells stay square).
-        """
-        conn = self._project_user_conn('Pantanal', 'Vegetação Secundária')
-        cur = conn.cursor()
-        try:
-            cur.execute("""
-                SELECT cell_oid, ST_XMin(geom), ST_YMin(geom), ST_XMax(geom), ST_YMax(geom),
-                       ST_AsGeoJSON(ST_ExteriorRing(ST_GeometryN(geom, 1)))
-                FROM public.ptn_tasks
-                WHERE tile_2 = %s AND geom IS NOT NULL
-                ORDER BY cell_oid
-            """, (tile_name,))
-            rows = cur.fetchall()
-            out = []
-            for r in rows:
-                try:
-                    ring = json.loads(r[5])['coordinates'] if r[5] else None
-                except (ValueError, KeyError, TypeError):
-                    ring = None
-                out.append({'cell_oid': r[0], 'xmin': r[1], 'ymin': r[2], 'xmax': r[3],
-                            'ymax': r[4], 'ring': ring})
-            return out
-        except Exception:
-            return []
-        finally:
-            cur.close()
-            conn.close()
-
-    def get_tile_boundary(self, tile_name):
-        """Tile geometry as WKT (only for the selection preview)."""
-        conn = self._project_user_conn('Pantanal', 'Vegetação Secundária')
-        cur = conn.cursor()
-        try:
-            cur.execute("SELECT ST_AsText(geom) FROM public.tiles_ptn WHERE tile = %s", (tile_name,))
-            row = cur.fetchone()
-            return row[0] if row else None
-        except Exception:
-            return None
         finally:
             cur.close()
             conn.close()
@@ -1308,26 +912,14 @@ class DBManager:
             if row is None:
                 return False, 'Amostra não encontrada.'
 
-            if biome == 'Pantanal' and project_type == 'Vegetação Secundária':
-                cur.execute("""
-                    SELECT g.finished_1
-                    FROM public.ptn_tasks g, vs_2024.output o
-                    WHERE o.fid = %s AND ST_Intersects(o.geom, g.geom)
-                    LIMIT 1
-                """, (fid,))
-                finished_row = cur.fetchone()
-                if finished_row and finished_row['finished_1']:
-                    if not is_admin:
-                        return False, 'O polígono pertence a um trabalho finalizado e não pode ser removido.'
-            else:
-                owner = row['analyst']
-                ts    = row['date']
-                if is_admin:
-                    pass
-                elif owner != username:
-                    return False, 'Você só pode apagar suas próprias amostras.'
-                elif ts is None or datetime.now().date() - ts > timedelta(days=1):
-                    return False, 'A amostra foi criada há mais de 24 horas e não pode ser apagada.'
+            owner = row['analyst']
+            ts    = row['date']
+            if is_admin:
+                pass
+            elif owner != username:
+                return False, 'Você só pode apagar suas próprias amostras.'
+            elif ts is None or datetime.now().date() - ts > timedelta(days=1):
+                return False, 'A amostra foi criada há mais de 24 horas e não pode ser apagada.'
 
             cur.execute(f"DELETE FROM {schema}.{table} WHERE fid=%s", (fid,))
             conn.commit()

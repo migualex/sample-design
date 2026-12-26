@@ -13,13 +13,11 @@ Sections: sampler_tool, sample_design (merged in 0.8.7).
 
 from qgis.core import (
     QgsGeometry, QgsRectangle, QgsCoordinateTransform,
-    QgsCoordinateReferenceSystem, QgsProject, QgsWkbTypes, Qgis
+    QgsCoordinateReferenceSystem, QgsProject, Qgis
 )
 from qgis.gui import QgsMapTool, QgsRubberBand
 from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtGui import QColor
-
-PIXEL_SIZE_M = 10.0
 
 
 class SamplerTool(QgsMapTool):
@@ -136,11 +134,12 @@ class SamplerTool(QgsMapTool):
 
         half_side_metres = (self.dock.pixel_size * PIXEL_SIZE_M) / 2.0
 
-        half_dx = half_side_metres / 111320.0
-        half_dy = half_side_metres / 110540.0
-
         x = point.x()
         y = point.y()
+        # a degree of longitude shortens with the latitude: about 5% at 18° S
+        m_lon, m_lat = metres_per_degree(y)
+        half_dx = half_side_metres / m_lon
+        half_dy = half_side_metres / m_lat
         rect = QgsRectangle(x - half_dx, y - half_dy,
                             x + half_dx, y + half_dy)
         return QgsGeometry.fromRect(rect)
@@ -157,9 +156,8 @@ try:
 except ImportError:
     from qgis.PyQt.QtWidgets import QAction
 from qgis.PyQt.QtGui import QIcon
-from qgis.PyQt.QtCore import Qt
 
-from .sampler_dock import SamplerDock
+from .sampler_dock import SamplerDock, metres_per_degree, PIXEL_SIZE_M
 
 
 class SampleDesign:

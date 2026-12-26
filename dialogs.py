@@ -17,10 +17,10 @@ from qgis.PyQt.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel,
     QLineEdit, QPushButton, QComboBox, QFrame,
     QStackedWidget, QWidget, QMessageBox, QCheckBox,
-    QApplication
+    QApplication, QAbstractItemView, QColorDialog, QListWidget, QListWidgetItem
 )
-from qgis.PyQt.QtCore import Qt
-from qgis.PyQt.QtGui import QPixmap, QPalette
+from qgis.PyQt.QtCore import Qt, QSize
+from qgis.PyQt.QtGui import QColor, QPixmap, QPalette
 
 from .db_config import API_PROJECTS, PROJETOS_POR_BIOMA
 try:
@@ -30,7 +30,8 @@ except ImportError:
 from .db_manager import DBManager
 
 
-def _detect_dark_theme():
+def detect_dark_theme():
+    """True when QGIS is using a dark theme."""
     try:
         app = QApplication.instance()
         if app is None:
@@ -39,21 +40,32 @@ def _detect_dark_theme():
     except Exception:
         return False
 
-_DARK_THEME = _detect_dark_theme()
+_DARK_THEME = detect_dark_theme()
 
+# palette of the whole plugin (also used by sampler_dock.py)
 if _DARK_THEME:
     C_BG      = '#2B2B2B'
     C_SURFACE = '#363636'
+    C_BORDER  = '#4A4A4A'
     C_TEXT    = '#E8E8E8'
     C_MUTED   = '#A8A8A8'
-    C_BORDER  = '#4A4A4A'
+    C_SELECT  = '#3A4A57'
+    C_BTN_HOVER = '#5B6B7A'  # outline buttons on hover
+    C_DISABLED_BG = '#3A3A3A'
+    C_DISABLED_TXT = '#7A7A7A'
 else:
     C_BG      = '#FAFBFC'
     C_SURFACE = '#FFFFFF'
+    C_BORDER  = '#E8ECF0'
     C_TEXT    = '#2D3142'
     C_MUTED   = '#8A93A2'
-    C_BORDER  = '#E8ECF0'
+    C_SELECT  = '#EAF4FA'
+    C_BTN_HOVER = '#2D3142'
+    C_DISABLED_BG = '#E2E8F0'
+    C_DISABLED_TXT = '#A0AEC0'
 
+C_STEEL   = '#7EB8D4'
+C_ROSE    = '#D4908A'
 C_FOCUS   = '#7EB8D4'
 C_BTN_PRI = '#7EB8D4'
 C_BTN_SEC = '#9BBFA8'
@@ -444,34 +456,8 @@ class LoginDialog(QDialog):
 # class_manager_dialog
 # ===========================================================================
 
-from qgis.PyQt.QtCore import Qt, QSize
-from qgis.PyQt.QtGui import QColor, QPalette
-from qgis.PyQt.QtWidgets import (
-    QAbstractItemView, QApplication, QColorDialog, QDialog, QFrame, QHBoxLayout, QLabel,
-    QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QVBoxLayout, QWidget,
-)
-
 from .db_manager import sanitize_text as _to_code   # same rule used for the "label" codes
 
-
-def _dark_theme():
-    app = QApplication.instance()
-    return bool(app) and app.palette().color(QPalette.ColorRole.Window).lightness() < 128
-
-
-# same palette as the dock (sampler_dock.py)
-if _dark_theme():
-    C_BG, C_SURFACE, C_BORDER, C_TEXT, C_MUTED = '#2B2B2B', '#363636', '#4A4A4A', '#E8E8E8', '#A8A8A8'
-    C_SELECT = '#3A4A57'
-    C_DISABLED_BG, C_DISABLED_TXT = '#3A3A3A', '#7A7A7A'
-    C_BTN_HOVER = '#5B6B7A'
-else:
-    C_BG, C_SURFACE, C_BORDER, C_TEXT, C_MUTED = '#FAFBFC', '#FFFFFF', '#E8ECF0', '#2D3142', '#8A93A2'
-    C_SELECT = '#EAF4FA'
-    C_DISABLED_BG, C_DISABLED_TXT = '#E2E8F0', '#A0AEC0'
-    C_BTN_HOVER = '#2D3142'
-C_STEEL = '#7EB8D4'
-C_ROSE = '#D4908A'
 
 _BTN_OUTLINE = f"""
     QPushButton {{
