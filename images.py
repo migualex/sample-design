@@ -1,34 +1,56 @@
 # -*- coding: utf-8 -*-
 # Created by Miguel Alexandre da Cunha
 """
-BDC images: Brazil Data Cube access token, Sentinel-2 composites (VRT) and the image navigator.
+BDC images: access token of the BIG/BDC platform, Sentinel-2 composites (S2-16D-2 cube) of the task
+tile and the navigation between image groups ("Connect" tab).
 
-Sections: bdc_auth, bdc_images, connect_nav (merged in 0.8.7).
+Nothing is written to disk: each image is a VRT in GDAL memory (/vsimem/) pointing to the BDC files
+over HTTP (/vsicurl/), so QGIS reads only the visible blocks.
 """
 
-
-# ===========================================================================
-# bdc_auth
-# ===========================================================================
-#
-# Access token of the BIG/BDC platform (https://data.inpe.br/docs/autenticacao/), mandatory
-# from January 4, 2027 for the STAC, the WTSS and the image files.
-#
-# The token is always sent in the "Authorization: Bearer" header, never in the address, so it
-# does not end up in layer names, VRTs, QGIS projects or log messages. The default one comes
-# from db_secrets.py (BDC_TOKEN), which is not versioned; each user may set his own in the
-# "Connect" tab (kept in the QGIS settings of this computer).
-
+import json
+import math
 import threading
+import time
+import urllib.error
 import urllib.request
+from datetime import date, timedelta
+from xml.sax.saxutils import escape
 
-from osgeo import gdal
-from qgis.core import QgsSettings
+import numpy as np
+from osgeo import gdal, ogr, osr
+
+from qgis.PyQt import sip
+from qgis.PyQt.QtCore import QEvent, QObject, Qt
+from qgis.PyQt.QtGui import QColor
+from qgis.PyQt.QtWidgets import (
+    QAbstractItemView, QAbstractSpinBox, QApplication, QComboBox,
+    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QPlainTextEdit, QPushButton, QSizePolicy, QTextEdit, QVBoxLayout, QWidget,
+)
+from qgis.core import (Qgis, QgsContrastEnhancement, QgsLayerTreeGroup, QgsProject,
+                       QgsRasterLayer, QgsSettings)
+
+# QAction lives in QtWidgets on Qt5 and in QtGui on Qt6 (QGIS 4)
+try:
+    from qgis.PyQt.QtGui import QAction
+except ImportError:
+    from qgis.PyQt.QtWidgets import QAction
+
+from . import workers
 
 try:
     from .db_secrets import BDC_TOKEN
 except Exception:
     BDC_TOKEN = ''
+
+# ═══════════════════════════════════════════════════════════════════════
+# Access token
+# ═══════════════════════════════════════════════════════════════════════
+# Mandatory from January 4, 2027 (https://data.inpe.br/docs/autenticacao/). Always sent in the
+# "Authorization: Bearer" header, never in the address, so it does not end up in layer names,
+# VRTs, projects or log messages. The default one (BDC_TOKEN) comes from db_secrets.py; each
+# user may set another in the "Connect" tab.
 
 HOST = 'https://data.inpe.br/'
 _S_TOKEN = 'SampleDesign/bdc_token'
@@ -120,35 +142,9 @@ def explain(error):
     return txt
 
 
-# ===========================================================================
-# bdc_images
-# ===========================================================================
-#
-# BDC Sentinel-2 images (S2-16D-2 cube, R11 G08 B04 composite) for the tile
-# of the Pantanal Secondary Vegetation task.
-#
-# Nothing is written to disk: each year is a VRT in GDAL memory (/vsimem/)
-# pointing to the BDC COGs over HTTP (/vsicurl/), so QGIS reads only the
-# visible blocks. VRTs and layers are removed when the package is
-# submitted, on logout and when the plugin is unloaded.
-
-import json
-import math
-import time
-import urllib.error
-import urllib.request
-from datetime import date, timedelta
-
-import numpy as np
-from osgeo import gdal, ogr, osr
-
-from xml.sax.saxutils import escape
-
-from qgis.core import QgsContrastEnhancement, QgsProject, QgsRasterLayer, QgsLayerTreeGroup
-
-from . import workers
-_configure_gdal = configure_gdal
-bdc_request = request
+# ═══════════════════════════════════════════════════════════════════════
+# Sentinel-2 images of the tile
+# ═══════════════════════════════════════════════════════════════════════
 
 STAC_URL = 'https://data.inpe.br/bdc/stac/v1/search'
 DATA_URL = 'https://data.inpe.br/bdc/data/s2-16d/v2'
@@ -214,7 +210,7 @@ def _stac_item(tile, year, ref=DEFAULT_REF):
         'query': {'bdc:tile': {'eq': tile}},
         'limit': 5,
     }).encode('utf-8')
-    req = bdc_request(STAC_URL, data=body, method='POST', headers={
+    req = request(STAC_URL, data=body, method='POST', headers={
         'Content-Type': 'application/json', 'Accept': 'application/geo+json'})
     with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
         feats = json.loads(resp.read().decode('utf-8')).get('features') or []
@@ -250,13 +246,13 @@ def build_vrt(tile, year, ref=DEFAULT_REF):
     """
     Builds the RGB VRT in memory (/vsimem). Returns (path, iso_date, error).
     """
-    _configure_gdal()
-    d, hrefs, origem = find_image(tile, year, ref)
+    configure_gdal()
+    d, hrefs, found_in = find_image(tile, year, ref)
     path = f'{VSIMEM_DIR}/{vrt_name(tile, year, ref)}'
     _unlink(path)
     err = write_rgb_vrt(path, hrefs)
     if err:
-        return None, d, f'{err} (fonte: {origem})'
+        return None, d, f'{err} (fonte: {found_in})'
     return path, d, None
 
 
@@ -286,7 +282,7 @@ def raster_medians(path, band_index, wkts, scale=None, offset=None, srs_wkt=None
     scale/offset: from the band metadata when not given. srs_wkt: CRS when the file has none.
     Returns [(value | None, number of pixels)]; None = outside the image or no data.
     """
-    _configure_gdal()
+    configure_gdal()
     ds = gdal.Open(path)
     if ds is None:
         raise RuntimeError('não foi possível abrir a imagem')
@@ -378,7 +374,7 @@ def cube_items(lon, lat, start, end):
         'limit': 500,
     }).encode('utf-8')
     for attempt in (0, 1):             # the catalogue sometimes answers 500 to one request
-        req = bdc_request(STAC_URL, data=body, method='POST', headers={
+        req = request(STAC_URL, data=body, method='POST', headers={
             'Content-Type': 'application/json', 'Accept': 'application/geo+json'})
         try:
             with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
@@ -417,7 +413,7 @@ def month_composites(tile, year, month=7):
         'query': {'bdc:tile': {'eq': tile}},
         'limit': 20,
     }).encode('utf-8')
-    req = bdc_request(STAC_URL, data=body, method='POST', headers={
+    req = request(STAC_URL, data=body, method='POST', headers={
         'Content-Type': 'application/json', 'Accept': 'application/geo+json'})
     with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
         feats = json.loads(resp.read().decode('utf-8')).get('features') or []
@@ -508,7 +504,7 @@ def raster_layer(path, name):
 
 def build_vrt_from(tile, iso_date, hrefs, rgb=None):
     """RGB VRT in memory for an explicit composite (rgb: see write_rgb_vrt). Returns (path, error)."""
-    _configure_gdal()
+    configure_gdal()
     path = f'{VSIMEM_DIR}/S2-16D_V2_{tile}_{iso_date.replace("-", "")}{_rgb_suffix(rgb)}.vrt'
     _unlink(path)
     err = write_rgb_vrt(path, hrefs, rgb)
@@ -520,7 +516,7 @@ def _rgb_suffix(rgb):
     return '' if not rgb or tuple(rgb) == BANDS else '_' + ''.join(rgb)
 
 
-MESES = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez']
+MONTHS = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez']
 
 
 def least_cloud_by_month(tile, years, months):
@@ -540,12 +536,12 @@ def least_cloud_by_month(tile, years, months):
 
 def pick_label(key):
     """'2024' for a year key, '2024 jul' for a (year, month) key."""
-    return f'{key[0]} {MESES[key[1] - 1]}' if isinstance(key, tuple) else str(key)
+    return f'{key[0]} {MONTHS[key[1] - 1]}' if isinstance(key, tuple) else str(key)
 
 
 def months_label(months):
     """'jul', 'jul a set' (consecutive months) or 'jul, set'."""
-    meses = MESES
+    meses = MONTHS
     months = sorted(months)
     if len(months) == 1:
         return meses[months[0] - 1]
@@ -563,20 +559,20 @@ def load_tile_composites(tile, picks, log=None, month=7, months=None, rgb=None):
     log = log or (lambda m: None)
     remove_images()
     project = QgsProject.instance()
-    rotulo = months_label(months or (month,))
-    group = project.layerTreeRoot().addGroup(f'{GROUP_PREFIX} — Tile {tile} ({rotulo}, menor nuvem)')
+    month_label = months_label(months or (month,))
+    group = project.layerTreeRoot().addGroup(f'{GROUP_PREFIX} — Tile {tile} ({month_label}, menor nuvem)')
     group.setCustomProperty(LAYER_PROP, tile)
     subgroups = []
     vrts, errs = workers.run_wait({y: (build_vrt_from, tile, c['date'], c['hrefs'], rgb)
                                    for y, c in picks.items() if c}, 'gdal')
     for key, comp in picks.items():
         year = pick_label(key)
-        onde = MESES[key[1] - 1] if isinstance(key, tuple) else rotulo
+        place = MONTHS[key[1] - 1] if isinstance(key, tuple) else month_label
         sub = group.addGroup(year)
         sub.setCustomProperty(LAYER_PROP, tile)
         subgroups.append(sub)
         if not comp:
-            log(f'Imagem {year} do tile {tile}: nenhuma composição em {onde} no BDC.')
+            log(f'Imagem {year} do tile {tile}: nenhuma composição em {place} no BDC.')
             sub.setName(f'{year} (indisponível)')
             continue
         d = comp['date']
@@ -647,10 +643,10 @@ def _load_year(project, sub, tile, year, vrt, log, ref=DEFAULT_REF):
     lyr.setCustomProperty(DATE_PROP, d)
     project.addMapLayer(lyr, False)
     sub.addLayer(lyr)
-    dia = f'{d[8:10]}/{d[5:7]}/{d[0:4]}'
-    nota = '' if d.endswith(f'-{ref[0]:02d}-{ref[1]:02d}') else \
-        f' (cubo de 16 dias iniciado em {dia}, que contém {_ddmm(ref)})'
-    log(f'Imagem {year} carregada: {lyr.name()}{nota}')
+    day = f'{d[8:10]}/{d[5:7]}/{d[0:4]}'
+    remark = '' if d.endswith(f'-{ref[0]:02d}-{ref[1]:02d}') else \
+        f' (cubo de 16 dias iniciado em {day}, que contém {_ddmm(ref)})'
+    log(f'Imagem {year} carregada: {lyr.name()}{remark}')
 
 
 def stop_rendering():
@@ -671,11 +667,11 @@ def remove_images():
         project.removeMapLayers(ids)
     root = project.layerTreeRoot()
     # top-level groups only: year subgroups go with their parent
-    topo = [n for n in root.findGroups(True)
+    top_groups = [n for n in root.findGroups(True)
             if n.customProperty(LAYER_PROP) is not None
             and not (isinstance(n.parent(), QgsLayerTreeGroup)
                      and n.parent().customProperty(LAYER_PROP) is not None)]
-    for g in topo:
+    for g in top_groups:
         g.parent().removeChildNode(g)
     _clear_vsimem()
 
@@ -693,42 +689,15 @@ def _clear_vsimem():
         pass
 
 
-# ===========================================================================
-# connect_nav
-# ===========================================================================
-#
-# Layer-group navigation (from the "Connect" plugin), used only in the
-# API projects (Pantanal VS and Amazônia NF). The panel lives in the "Connect" tab:
-#
-#   • the BDC image year subgroups (2026, 2025, 2024) are added automatically;
-#   • other groups can be added from the legend context menu;
-#   • ↑ / ↓ show the previous/next group (one visible at a time);
-#   • F9 switches to/from the "Connect" tab (on_f9 callback set by the dock).
-#
-# Keys are only captured with the QGIS main window active, no modal dialog
-# open and focus outside text fields, lists and combo boxes, so the arrows
-# keep working there.
+# ═══════════════════════════════════════════════════════════════════════
+# Navigation between layer groups
+# ═══════════════════════════════════════════════════════════════════════
+# Used only in the API projects. The image year subgroups are added automatically and other groups
+# from the legend context menu; ↑ / ↓ show the previous/next group and F9 switches to the
+# "Connect" tab. Keys are captured only with the focus outside text fields, lists and combo boxes.
 
-from qgis.PyQt import sip
-from qgis.PyQt.QtCore import QEvent, QObject, Qt
-from qgis.PyQt.QtGui import QColor
-from qgis.PyQt.QtWidgets import (
-    QAbstractItemView, QAbstractSpinBox, QApplication, QComboBox,
-    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-    QPlainTextEdit, QPushButton, QSizePolicy, QTextEdit, QVBoxLayout, QWidget,
-)
-from qgis.core import Qgis, QgsLayerTreeGroup
-
-# QAction lives in QtWidgets on Qt5 and in QtGui on Qt6 (QGIS 4)
-try:
-    from qgis.PyQt.QtGui import QAction
-except ImportError:
-    from qgis.PyQt.QtWidgets import QAction
-
-# Sample Design palette (same values as sampler_dock.py)
-C_ATIVO = '#7EB8D4'
-C_INATIVO = '#A0AEC0'
-C_ITEM_ATIVO = '#5B9BBF'
+C_ACTIVE = '#7EB8D4'
+C_ITEM_ACTIVE = '#5B9BBF'
 
 _TEXT_WIDGETS = (QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox, QComboBox,
                  QAbstractItemView)
@@ -802,12 +771,12 @@ class ConnectNav(QObject):
         self.btn_remove.clicked.connect(self._remove_selected)
         lay.addLayout(row)
 
-        dica = QLabel('Para incluir outro grupo: botão direito nele na legenda → '
+        hint = QLabel('Para incluir outro grupo: botão direito nele na legenda → '
                       '"Connect: Adicionar grupo".')
-        dica.setWordWrap(True)
-        dica.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
-        dica.setStyleSheet('color:#8A93A2; font-size:7.5pt;')
-        lay.addWidget(dica)
+        hint.setWordWrap(True)
+        hint.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        hint.setStyleSheet('color:#8A93A2; font-size:7.5pt;')
+        lay.addWidget(hint)
         self.btn_token = QPushButton('Token BIG/BDC')
         self.btn_token.setToolTip('Token de acesso às imagens e séries do Brazil Data Cube. O plugin já vem '
                                   'com um; informe o seu se preferir ou se o padrão expirar.')
@@ -850,11 +819,11 @@ class ConnectNav(QObject):
         self._paint_current()
 
     def _prune(self):
-        vivos = [g for g in self._groups if not sip.isdeleted(g) and g.parent() is not None]
-        if len(vivos) != len(self._groups):
-            atual = self._groups[self._current] if 0 <= self._current < len(self._groups) else None
-            self._groups = vivos
-            self._current = vivos.index(atual) if atual in vivos else -1
+        alive = [g for g in self._groups if not sip.isdeleted(g) and g.parent() is not None]
+        if len(alive) != len(self._groups):
+            current = self._groups[self._current] if 0 <= self._current < len(self._groups) else None
+            self._groups = alive
+            self._current = alive.index(current) if current in alive else -1
             self._refresh_list()
             self._paint_current()
 
@@ -937,7 +906,7 @@ class ConnectNav(QObject):
             it = QListWidgetItem(('▶ ' if i == self._current else '   ') + self._label(g))
             it.setData(Qt.ItemDataRole.UserRole, i)
             if i == self._current:
-                it.setForeground(QColor(C_ITEM_ATIVO))
+                it.setForeground(QColor(C_ITEM_ACTIVE))
             self.list.addItem(it)
         if 0 <= self._current < self.list.count():
             self.list.setCurrentRow(self._current)
@@ -951,15 +920,15 @@ class ConnectNav(QObject):
         return g.name()
 
     def _order_from_list(self, *args):
-        atual = self._groups[self._current] if 0 <= self._current < len(self._groups) else None
-        nova = []
+        current = self._groups[self._current] if 0 <= self._current < len(self._groups) else None
+        reordered = []
         for r in range(self.list.count()):
             i = self.list.item(r).data(Qt.ItemDataRole.UserRole)
             if isinstance(i, int) and 0 <= i < len(self._groups):
-                nova.append(self._groups[i])
-        if len(nova) == len(self._groups):
-            self._groups = nova
-            self._current = nova.index(atual) if atual in nova else -1
+                reordered.append(self._groups[i])
+        if len(reordered) == len(self._groups):
+            self._groups = reordered
+            self._current = reordered.index(current) if current in reordered else -1
         self._refresh_list()
 
     def _jump_to_item(self, item):
@@ -982,11 +951,11 @@ class ConnectNav(QObject):
 
     def _paint_current(self):
         # the active group is marked (▶) in the list and shown on the QGIS status bar
-        ativo = 0 <= self._current < len(self._groups)
-        if self._enabled and ativo:
+        is_active = 0 <= self._current < len(self._groups)
+        if self._enabled and is_active:
             lbl = self._status_label()
             lbl.setText(f'  {self._label(self._groups[self._current])}  ')
-            lbl.setStyleSheet(f'color:white; background:{C_ATIVO}; font-size:10px; '
+            lbl.setStyleSheet(f'color:white; background:{C_ACTIVE}; font-size:10px; '
                               'padding:2px 10px; border-radius:3px; font-weight:bold;')
             lbl.setVisible(True)
         elif self._status is not None:
@@ -1001,9 +970,9 @@ class ConnectNav(QObject):
         except Exception:
             return
         self._prune()
-        grupos = [n for n in nodes if isinstance(n, QgsLayerTreeGroup)]
-        add = [g for g in grupos if g not in self._groups]
-        rem = [g for g in grupos if g in self._groups]
+        chosen_groups = [n for n in nodes if isinstance(n, QgsLayerTreeGroup)]
+        add = [g for g in chosen_groups if g not in self._groups]
+        rem = [g for g in chosen_groups if g in self._groups]
         if not add and not rem:
             return
         menu.addSeparator()

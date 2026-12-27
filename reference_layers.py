@@ -1,47 +1,36 @@
 # -*- coding: utf-8 -*-
 # Created by Miguel Alexandre da Cunha
 """
-Reference layers of the tile: Prodes masks (counter-mask) and TerraClass.
+Reference layers of the task tile: Prodes masks, counter-mask and TerraClass.
 
-Sections: prodes_masks, terraclass (merged in 0.8.7).
+The masks come from an API collection or from a TerraBrasilis WFS layer ('workspace:layer'), are
+clipped to the tile and stored in the work package (layer "mascara"), so they also work offline.
 """
 
-
-# ===========================================================================
-# prodes_masks
-# ===========================================================================
-#
-# Reference layers of the task tile (for NF: TerraBrasilis "Máscara de área acumulada de
-# supressão da vegetação nativa não florestal (2000)" and "Hidrografia em não floresta"),
-# read only inside the tile and stored in the work package (layer "mascara"), so they also
-# work offline. They are drawn as outlines only, as a visual reference over the images.
-#
-# A source is either an API collection (the NF layers are only published as shapefiles, so
-# setup_databases.py nf loads them into the NF database and the API serves them by bbox) or a
-# TerraBrasilis WFS layer ('workspace:layer').
-
+import glob
 import json
+import os
+import shutil
+import tempfile
 import urllib.parse
 import urllib.request
 
-from qgis.core import (Qgis, QgsWkbTypes, QgsFeature, QgsFillSymbol, QgsGeometry,
-                       QgsProject, QgsCategorizedSymbolRenderer, QgsRendererCategory,
-                       QgsSingleSymbolRenderer)
+from osgeo import gdal, ogr, osr
+from qgis.PyQt.QtGui import QColor
+from qgis.core import (Qgis, QgsCategorizedSymbolRenderer, QgsFeature, QgsFillSymbol, QgsGeometry,
+                       QgsPalettedRasterRenderer, QgsProject, QgsRasterLayer, QgsRendererCategory,
+                       QgsSingleSymbolRenderer, QgsWkbTypes)
 
 from . import workers
 from .api import geojson_to_wkt
 
 WFS_URL = 'https://terrabrasilis.dpi.inpe.br/geoserver/ows'
 MASK_PROP = 'sampledesign/mascara'   # marks the mask layer in the project
-# bump when the processing or the layers change, so packages download the mask again
-# (2: invalid TerraBrasilis polygons repaired before clipping; 3: NF reference layers)
-MASK_VERSION = 8   # 4: NF increments and residue; 5: general hydrography and forest counter-mask;
-                   # 6: Pantanal; 7: Pantanal counter-mask of the tile; 8: Pantanal from the API,
-                   # separate layers plus the counter-mask (Pantanal 2023 re-downloads by 'ano')
+MASK_VERSION = 8   # bump when the layers or their processing change: packages download the mask again
 _TIMEOUT = 180
 
-# names shown in the legend for each origem
-ORIGEM_NOMES = {
+# names shown in the legend for each layer key
+MASK_NAMES = {
     'supressao_nf': 'Supressão da vegetação nativa não florestal (acumulada 2000)',
     'hidrografia_nf': 'Hidrografia em não floresta',
     'incremento_nf': 'Incrementos de supressão da vegetação nativa não florestal',
@@ -56,7 +45,7 @@ ORIGEM_NOMES = {
     'contramascara_tile': 'Contramáscara do tile (fora do desmatamento Prodes)',
 }
 # what each mask is: tooltip of the layer in the Layers panel (separate masks)
-ORIGEM_DESCRICAO = {
+MASK_DESCRIPTIONS = {
     'hidrografia_ptn': 'Corpos d\'água (rios, lagoas e áreas alagáveis) mapeados pelo Prodes Pantanal. '
                        'Não são áreas de desmatamento.',
     'supressao_ptn': 'Área de vegetação nativa já suprimida até o ano 2000, ponto de partida do '
@@ -70,7 +59,7 @@ ORIGEM_DESCRICAO = {
                    '(por exemplo, por nuvens) e foi incluído depois, até 2023.',
 }
 MASK_GROUP = 'Máscaras de referência'
-# origens drawn as a translucent fill (no outline) instead of an outline
+# layer keys drawn as a translucent fill (no outline) instead of an outline
 FILLED = {'contramascara_floresta', 'contramascara_tile'}
 
 
@@ -100,39 +89,35 @@ def _fetch_api(client, collection, bbox):
     })
 
 
-# kept for older callers/tests
-_fetch_layer = _fetch_wfs
-
-
 def fetch_tile_mask(tile_geom, year, layers, log=None, client=None, counter=None):
     """
-    Reference features of the tile: list of (origem, ano, classe, QgsGeometry), clipped to
-    the tile. layers = [(source, origem, by_year)], by_year False (all years), True (up to
+    Reference features of the tile: list of (layer key, year, class, QgsGeometry), clipped to
+    the tile. layers = [(source, layer key, by_year)], by_year False (all years), True (up to
     year) or (first, last); source 'workspace:layer' is read
     from the TerraBrasilis WFS, any other name from the API collection of that name.
-    counter = origens of interest: the rest of the tile becomes one 'contramascara_tile'
+    counter = layer keys of interest: the rest of the tile becomes one 'contramascara_tile'
     feature (filled), so only those areas stay visible.
     """
     log = log or (lambda m: None)
     bb = tile_geom.boundingBox()
     bbox = (bb.xMinimum(), bb.yMinimum(), bb.xMaximum(), bb.yMaximum())
     out = []
-    for source, origem, by_year in layers:
-        nome = ORIGEM_NOMES.get(origem, origem)
+    for source, layer_key, by_year in layers:
+        name = MASK_NAMES.get(layer_key, layer_key)
         if ':' in source:
-            log(f'Máscara: baixando {nome} do TerraBrasilis')
+            log(f'Máscara: baixando {name} do TerraBrasilis')
             feats = workers.call_wait(_fetch_wfs, source, bbox)
         else:
-            log(f'Máscara: baixando {nome} da API')
+            log(f'Máscara: baixando {name} da API')
             feats = workers.call_wait(_fetch_api, client, source, bbox)
         n = 0
         for f in feats:
             p = f.get('properties') or {}
-            ano = p.get('year')
-            if by_year and ano is not None:
+            feat_year = p.get('year')
+            if by_year and feat_year is not None:
                 # True: up to the mask year; (first, last): only those years
                 lo, hi = by_year if isinstance(by_year, (tuple, list)) else (None, year)
-                if (lo is not None and int(ano) < lo) or (hi is not None and int(ano) > hi):
+                if (lo is not None and int(feat_year) < lo) or (hi is not None and int(feat_year) > hi):
                     continue
             wkt = geojson_to_wkt(f.get('geometry'))
             if not wkt:
@@ -152,12 +137,12 @@ def fetch_tile_mask(tile_geom, year, layers, log=None, client=None, counter=None
             if g.isEmpty() or g.area() <= 0:
                 continue
             try:
-                ano = int(ano) if ano not in (None, '') else None
+                feat_year = int(feat_year) if feat_year not in (None, '') else None
             except (TypeError, ValueError):
-                ano = None
-            out.append((origem, ano, str(p.get('class_name') or p.get('main_class') or ''), g))
+                feat_year = None
+            out.append((layer_key, feat_year, str(p.get('class_name') or p.get('main_class') or ''), g))
             n += 1
-        log(f'Máscara: {n} polígono(s) de {nome}.')
+        log(f'Máscara: {n} polígono(s) de {name}.')
     if counter:
         keep = [g for o, _a, _c, g in out if o in counter]
         rest = tile_geom.difference(QgsGeometry.unaryUnion(keep)) if keep else QgsGeometry(tile_geom)
@@ -173,20 +158,20 @@ def write_mask(layer, features):
     """Replaces the content of the package mask layer."""
     pr = layer.dataProvider()
     pr.truncate()
-    novos = []
-    for origem, ano, classe, g in features:
+    new_items = []
+    for layer_key, year, class_name, g in features:
         g = QgsGeometry(g)
         g.convertToMultiType()
         f = QgsFeature(layer.fields())
         f.setGeometry(g)
-        f['origem'] = origem
-        f['ano'] = ano
-        f['classe'] = classe
-        novos.append(f)
-    if novos:
-        pr.addFeatures(novos)
+        f['origem'] = layer_key
+        f['ano'] = year
+        f['classe'] = class_name
+        new_items.append(f)
+    if new_items:
+        pr.addFeatures(new_items)
     layer.updateExtents()
-    return len(novos)
+    return len(new_items)
 
 
 MASK_FILL = '0,0,0,155'   # black, alpha 155: fill of every mask
@@ -208,19 +193,19 @@ def _fill_symbol(color):
 
 def style_mask(layer, colors, hollow=False):
     """
-    Every mask: black fill (alpha 155) with one outline colour per origem (e.g. suppression
-    yellow, hydrography blue); origens in FILLED (counter-masks) are fill only, no outline,
+    Every mask: black fill (alpha 155) with one outline colour per layer key (e.g. suppression
+    yellow, hydrography blue); layer keys in FILLED (counter-masks) are fill only, no outline,
     drawn below the others. hollow: only the counter-masks are drawn (they already cover what
     is not to be looked at); the other layers stay in the package but have no symbol.
     """
     cats = []
-    for origem, color in colors.items():
-        filled = origem in FILLED
+    for layer_key, color in colors.items():
+        filled = layer_key in FILLED
         if hollow and not filled:
             continue
         sym = _fill_symbol(color) if filled else _outline_symbol(color)
         sym.symbolLayer(0).setRenderingPass(0 if filled else 1)
-        cats.append(QgsRendererCategory(origem, sym, ORIGEM_NOMES.get(origem, origem)))
+        cats.append(QgsRendererCategory(layer_key, sym, MASK_NAMES.get(layer_key, layer_key)))
     renderer = QgsCategorizedSymbolRenderer('origem', cats)
     renderer.setUsingSymbolLevels(True)
     layer.setRenderer(renderer)
@@ -230,7 +215,7 @@ def style_mask(layer, colors, hollow=False):
 
 def add_separate_masks(items, images_prop, color=MASK_FILL, group_name=MASK_GROUP):
     """
-    One layer per mask (items = [(origem, layer)]), each with a translucent black fill and no
+    One layer per mask (items = [(layer key, layer)]), each with a translucent black fill and no
     outline, in a group right above the images, so each one can be switched off on its own.
     The layer name says what it is; the tooltip (abstract) explains it. group_name=None:
     the layers go straight above the images, without a group.
@@ -246,15 +231,15 @@ def add_separate_masks(items, images_prop, color=MASK_FILL, group_name=MASK_GROU
     if group_name:
         group = root.insertGroup(idx, group_name)
         group.setCustomProperty(MASK_PROP, '1')
-    for i, (origem, layer) in enumerate(items):
-        layer.setName(ORIGEM_NOMES.get(origem, origem))
-        texto = ORIGEM_DESCRICAO.get(origem, '')
-        if texto:
+    for i, (layer_key, layer) in enumerate(items):
+        layer.setName(MASK_NAMES.get(layer_key, layer_key))
+        text = MASK_DESCRIPTIONS.get(layer_key, '')
+        if text:
             props = getattr(layer, 'serverProperties', None)
             if props is not None and hasattr(props(), 'setAbstract'):
-                props().setAbstract(texto)
+                props().setAbstract(text)
             else:
-                layer.setAbstract(texto)
+                layer.setAbstract(text)
         layer.setRenderer(QgsSingleSymbolRenderer(_fill_symbol(color)))
         layer.setOpacity(1.0)
         layer.setCustomProperty(MASK_PROP, '1')
@@ -292,32 +277,13 @@ def remove_masks():
             parent.removeChildNode(group)
 
 
-# ===========================================================================
-# terraclass
-# ===========================================================================
-#
-# TerraClass Amazônia (Embrapa/INPE) as auxiliary layers of the task tile.
-#
-# Raster, not vector: the TerraClass GeoServer serves the maps as WCS coverages, so only
-# the piece of the tile is downloaded (about 5-10 s and 14 MB per year, ~0.4 MB once
-# stored compressed), while the vector data is only offered for the whole biome. The clip
-# is requested at ~30 m (the native TerraClass resolution; the coverage is resampled to
-# 10 m in EPSG:3857), reprojected to EPSG:4674 (the CRS of every other layer of the task),
-# cut to the tile outline and kept in a temporary folder of the QGIS session (not in the
-# workspace). The folder is deleted when the package or the plugin is closed, and folders
-# left by earlier sessions (QGIS killed) are deleted the next time.
-
-import glob
-import os
-import shutil
-import tempfile
-import urllib.parse
-import urllib.request
-
-from osgeo import gdal, ogr, osr
-from qgis.core import (QgsColorRampShader, QgsPalettedRasterRenderer, QgsProject,
-                       QgsRasterLayer)
-from qgis.PyQt.QtGui import QColor
+# ═══════════════════════════════════════════════════════════════════════
+# TerraClass
+# ═══════════════════════════════════════════════════════════════════════
+# Raster, not vector: the GeoServer serves the maps as WCS coverages, so only the piece of the tile
+# is downloaded (~14 MB per year, ~0.4 MB once compressed). It is requested at ~30 m (the native
+# resolution), reprojected to EPSG:4674, cut to the tile outline and kept in a temporary folder
+# that is deleted when the package or the plugin is closed.
 
 WCS_URL = 'https://www.terraclass.gov.br/geoserver/ows'
 COVERAGE = 'TerraClass__tc_amazonia_{year}_raster'
@@ -424,11 +390,11 @@ def download_tile(year, tile_wkt_4674, out_path, log=None):
         f = ogr.Feature(lyr.GetLayerDefn()); f.SetGeometry(geom); lyr.CreateFeature(f)
         f = None; ds_cut = None
         tmp = out_path + '.part'
-        out = gdal.Warp(tmp, raw, options=gdal.WarpOptions(
+        ds_out = gdal.Warp(tmp, raw, options=gdal.WarpOptions(
             format='GTiff', dstSRS='EPSG:4674', cutlineDSName=cut, cropToCutline=True,
             dstNodata=0, resampleAlg='near',
             creationOptions=['COMPRESS=DEFLATE', 'TILED=YES']))
-        out = None   # closes the file (written to disk only now)
+        del ds_out   # closes the file (written to disk only now)
         os.replace(tmp, out_path)
     finally:
         gdal.Unlink(raw)

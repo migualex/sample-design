@@ -1,23 +1,26 @@
 # -*- coding: utf-8 -*-
 # Created by Miguel Alexandre da Cunha
 """
-QGIS plugin entry point (menu/toolbar action, dock) and the sampling map tool.
-
-Sections: sampler_tool, sample_design (merged in 0.8.7).
+QGIS plugin entry point (menu/toolbar action and dock) and the sampling map tool.
 """
 
+import os
 
-# ===========================================================================
-# sampler_tool
-# ===========================================================================
-
+from qgis.PyQt.QtCore import Qt
+from qgis.PyQt.QtGui import QColor, QIcon
 from qgis.core import (
     QgsGeometry, QgsRectangle, QgsCoordinateTransform,
     QgsCoordinateReferenceSystem, QgsProject, Qgis
 )
 from qgis.gui import QgsMapTool, QgsRubberBand
-from qgis.PyQt.QtCore import Qt
-from qgis.PyQt.QtGui import QColor
+
+# QAction lives in QtWidgets on Qt5 and in QtGui on Qt6 (QGIS 4)
+try:
+    from qgis.PyQt.QtGui import QAction
+except ImportError:
+    from qgis.PyQt.QtWidgets import QAction
+
+from .sampler_dock import SamplerDock, metres_per_degree, PIXEL_SIZE_M
 
 
 class SamplerTool(QgsMapTool):
@@ -143,21 +146,6 @@ class SamplerTool(QgsMapTool):
         rect = QgsRectangle(x - half_dx, y - half_dy,
                             x + half_dx, y + half_dy)
         return QgsGeometry.fromRect(rect)
-
-
-# ===========================================================================
-# sample_design
-# ===========================================================================
-
-import os
-# QAction lives in QtWidgets on Qt5 and in QtGui on Qt6 (QGIS 4)
-try:
-    from qgis.PyQt.QtGui import QAction
-except ImportError:
-    from qgis.PyQt.QtWidgets import QAction
-from qgis.PyQt.QtGui import QIcon
-
-from .sampler_dock import SamplerDock, metres_per_degree, PIXEL_SIZE_M
 
 
 class SampleDesign:

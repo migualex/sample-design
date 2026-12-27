@@ -1,15 +1,8 @@
 # -*- coding: utf-8 -*-
 # Created by Miguel Alexandre da Cunha
 """
-Dialogs: login and class management.
-
-Sections: login_dialog, class_manager_dialog (merged in 0.8.7).
+Login and class management dialogs, and the colour palette of the plugin.
 """
-
-
-# ===========================================================================
-# login_dialog
-# ===========================================================================
 
 import os
 
@@ -22,12 +15,12 @@ from qgis.PyQt.QtWidgets import (
 from qgis.PyQt.QtCore import Qt, QSize
 from qgis.PyQt.QtGui import QColor, QPixmap, QPalette
 
-from .db_config import API_PROJECTS, PROJETOS_POR_BIOMA
+from .db_config import API_PROJECTS, PROJECTS_BY_BIOME
 try:
     from .db_config import API_ADMINS
 except ImportError:
     API_ADMINS = []
-from .db_manager import DBManager
+from .db_manager import DBManager, sanitize_text
 
 
 def detect_dark_theme():
@@ -172,14 +165,14 @@ class LoginDialog(QDialog):
 
     def _apply_api_only_mode(self):
         """No PostgreSQL: only the API projects (Pantanal VS, Amazônia NF) are offered."""
-        self.combo_bioma.blockSignals(True)
-        self.combo_bioma.clear()
-        self.combo_bioma.addItems(sorted({b for b, _ in API_PROJECTS}))
-        self.combo_bioma.blockSignals(False)
-        self._update_projetos()
+        self.combo_biome.blockSignals(True)
+        self.combo_biome.clear()
+        self.combo_biome.addItems(sorted({b for b, _ in API_PROJECTS}))
+        self.combo_biome.blockSignals(False)
+        self._update_projects()
         self.edit_pass.setPlaceholderText('não verificada no modo API')
-        self.btn_criar_conta.setVisible(False)
-        self.lbl_sem_acesso.setVisible(False)
+        self.btn_create_account.setVisible(False)
+        self.lbl_no_access.setVisible(False)
         self.lbl_err.setStyleSheet(f'color: {C_MUTED}; font-size: 8pt;')
         self.lbl_err.setText('PostgreSQL indisponível. Entrando pela API.')
 
@@ -204,17 +197,17 @@ class LoginDialog(QDialog):
         lay.addWidget(self.edit_pass)
 
         lay.addWidget(self._lbl('Bioma'))
-        self.combo_bioma = QComboBox()
-        self.combo_bioma.setMinimumHeight(36)
-        self.combo_bioma.addItems(['Amazônia', 'Pantanal'])
-        self.combo_bioma.currentIndexChanged.connect(self._on_biome_changed)
-        lay.addWidget(self.combo_bioma)
+        self.combo_biome = QComboBox()
+        self.combo_biome.setMinimumHeight(36)
+        self.combo_biome.addItems(['Amazônia', 'Pantanal'])
+        self.combo_biome.currentIndexChanged.connect(self._on_biome_changed)
+        lay.addWidget(self.combo_biome)
 
         lay.addWidget(self._lbl('Projeto'))
-        self.combo_projeto = QComboBox()
-        self.combo_projeto.setMinimumHeight(36)
-        self._update_projetos()
-        lay.addWidget(self.combo_projeto)
+        self.combo_project = QComboBox()
+        self.combo_project.setMinimumHeight(36)
+        self._update_projects()
+        lay.addWidget(self.combo_project)
 
         lay.addSpacing(6)
 
@@ -245,10 +238,10 @@ class LoginDialog(QDialog):
         lay.addSpacing(12)
 
         row = QHBoxLayout()
-        self.lbl_sem_acesso = self._small('Ainda não tem acesso?')
-        row.addWidget(self.lbl_sem_acesso)
+        self.lbl_no_access = self._small('Ainda não tem acesso?')
+        row.addWidget(self.lbl_no_access)
         btn2 = QPushButton('Criar conta')
-        self.btn_criar_conta = btn2
+        self.btn_create_account = btn2
         btn2.setFlat(True)
         btn2.setCursor(Qt.CursorShape.PointingHandCursor)
         btn2.setStyleSheet(
@@ -261,19 +254,19 @@ class LoginDialog(QDialog):
         lay.addLayout(row)
         return pg
 
-    def _update_projetos(self):
+    def _update_projects(self):
         """Fills the project combo for the selected biome."""
-        bioma = self.combo_bioma.currentText()
-        self.combo_projeto.blockSignals(True)
-        self.combo_projeto.clear()
-        projetos = PROJETOS_POR_BIOMA.get(bioma, [])
+        biome = self.combo_biome.currentText()
+        self.combo_project.blockSignals(True)
+        self.combo_project.clear()
+        projects = PROJECTS_BY_BIOME.get(biome, [])
         if self.api_only:
-            projetos = [p for p in projetos if (bioma, p) in API_PROJECTS]
-        self.combo_projeto.addItems(projetos)
-        self.combo_projeto.blockSignals(False)
+            projects = [p for p in projects if (biome, p) in API_PROJECTS]
+        self.combo_project.addItems(projects)
+        self.combo_project.blockSignals(False)
 
     def _on_biome_changed(self, idx):
-        self._update_projetos()
+        self._update_projects()
 
     def _page_register(self):
         pg  = QWidget()
@@ -287,7 +280,7 @@ class LoginDialog(QDialog):
         lay.addSpacing(4)
 
         for attr, label, hint in [
-            ('edit_reg_nome', 'Nome completo',  'Ana Lima'),
+            ('edit_reg_fullname', 'Nome completo',  'Ana Lima'),
             ('edit_reg_user', 'Usuário',        'ana.lima  (sem espaços)'),
             ('edit_reg_pass', 'Senha',          'mínimo 6 caracteres'),
             ('edit_reg_pass2','Confirmar senha','••••••••'),
@@ -305,10 +298,10 @@ class LoginDialog(QDialog):
 
         lay.addSpacing(2)
         lay.addWidget(self._lbl('Bioma principal'))
-        self.combo_reg_bioma = QComboBox()
-        self.combo_reg_bioma.setMinimumHeight(36)
-        self.combo_reg_bioma.addItems(['Amazônia', 'Pantanal'])
-        lay.addWidget(self.combo_reg_bioma)
+        self.combo_reg_biome = QComboBox()
+        self.combo_reg_biome.setMinimumHeight(36)
+        self.combo_reg_biome.addItems(['Amazônia', 'Pantanal'])
+        lay.addWidget(self.combo_reg_biome)
 
         lay.addSpacing(6)
         self.lbl_reg_err = QLabel('')
@@ -343,11 +336,11 @@ class LoginDialog(QDialog):
     def _do_login(self):
         user  = self.edit_user.text().strip()
         pwd   = self.edit_pass.text()
-        bioma = self.combo_bioma.currentText()
-        projeto = self.combo_projeto.currentText()
+        biome = self.combo_biome.currentText()
+        project = self.combo_project.currentText()
 
         if self.api_only:
-            self._do_login_api_only(user, bioma, projeto)
+            self._do_login_api_only(user, biome, project)
             return
         if not user or not pwd:
             self.lbl_err.setText('Preencha usuário e senha.')
@@ -358,12 +351,12 @@ class LoginDialog(QDialog):
             self.lbl_err.setText(f'✗  {result}')
             return
         self.user_info = result
-        self.biome     = bioma
-        self.project_type = projeto
+        self.biome     = biome
+        self.project_type = project
         self.audit_mode = bool(self.chk_audit.isChecked() and result.get('is_auditor', False))
         self.accept()
 
-    def _do_login_api_only(self, user, bioma, projeto):
+    def _do_login_api_only(self, user, biome, project):
         self.lbl_err.setStyleSheet(f'color: {C_ERR}; font-size: 8pt;')
         if not user:
             self.lbl_err.setText('Preencha o usuário.')
@@ -395,21 +388,20 @@ class LoginDialog(QDialog):
             'is_admin': user in API_ADMINS,  # no PostgreSQL: db_config.API_ADMINS
             'is_auditor': audit, 'auth_local': True,
         }
-        self.biome        = bioma
-        self.project_type = projeto
+        self.biome        = biome
+        self.project_type = project
         self.audit_mode   = audit
         self.accept()
 
     def _do_register(self):
-        nome  = self.edit_reg_nome.text().strip()
+        name  = self.edit_reg_fullname.text().strip()
         user  = self.edit_reg_user.text().strip()
         pwd   = self.edit_reg_pass.text()
         pwd2  = self.edit_reg_pass2.text()
-        bioma = self.combo_reg_bioma.currentText()
-        is_auditor = False
+        biome = self.combo_reg_biome.currentText()
         self.lbl_reg_err.setText('')
 
-        if not all([nome, user, pwd, pwd2]):
+        if not all([name, user, pwd, pwd2]):
             self.lbl_reg_err.setText('Preencha todos os campos.')
             return
         if ' ' in user:
@@ -423,12 +415,12 @@ class LoginDialog(QDialog):
             return
 
         self.lbl_reg_err.setText('Criando')
-        ok, msg = self.db.register_user(user, nome, pwd, bioma)
+        ok, msg = self.db.register_user(user, name, pwd, biome)
         if not ok:
             self.lbl_reg_err.setText(f'✗  {msg}')
             return
 
-        QMessageBox.information(self, 'Sample Design', f'Bem-vindo(a), {nome}!')
+        QMessageBox.information(self, 'Sample Design', f'Bem-vindo(a), {name}!')
         self.edit_user.setText(user)
         self.edit_pass.clear()
         self.stack.setCurrentIndex(0)
@@ -452,13 +444,10 @@ class LoginDialog(QDialog):
         line.setStyleSheet(f'color:{C_BORDER}; max-height:1px;')
         return line
 
-# ===========================================================================
-# class_manager_dialog
-# ===========================================================================
 
-from .db_manager import sanitize_text as _to_code   # same rule used for the "label" codes
-
-
+# ═══════════════════════════════════════════════════════════════════════
+# Class management
+# ═══════════════════════════════════════════════════════════════════════
 _BTN_OUTLINE = f"""
     QPushButton {{
         background: {C_SURFACE}; color: {C_TEXT}; border: 1.5px solid {C_BORDER};
@@ -499,12 +488,12 @@ class _ClassRow(QWidget):
         sw.setStyleSheet(_swatch_css(color))
         name = QLabel(label)
         name.setStyleSheet(f'color:{C_TEXT}; font-size:9pt; background:transparent;')
-        cod = QLabel(code)
-        cod.setStyleSheet(f'color:{C_MUTED}; font-size:7.5pt; font-family:Consolas,monospace;'
+        code_lbl = QLabel(code)
+        code_lbl.setStyleSheet(f'color:{C_MUTED}; font-size:7.5pt; font-family:Consolas,monospace;'
                           'background:transparent;')
         lay.addWidget(sw)
         lay.addWidget(name, 1)
-        lay.addWidget(cod)
+        lay.addWidget(code_lbl)
 
 
 class ClassManagerDialog(QDialog):
@@ -693,7 +682,7 @@ class ClassManagerDialog(QDialog):
             self._refresh_list(keep=r + 1)
 
     def _on_name_changed(self, text):
-        code = _to_code(text.strip())
+        code = sanitize_text(text.strip())
         self.lbl_code.setText(f'Código: {code}' if code else '')
         self.btn_add.setEnabled(bool(code))
 
@@ -711,7 +700,7 @@ class ClassManagerDialog(QDialog):
 
     def _add_class(self):
         name = self.edit_name.text().strip()
-        code = _to_code(name)
+        code = sanitize_text(name)
         if not code:
             return
         existing = [c[0] for c in self._classes]

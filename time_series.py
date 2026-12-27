@@ -31,7 +31,7 @@ from qgis.PyQt import sip
 
 try:
     import numpy as np
-except ImportError:  # pragma: no cover - QGIS always ships numpy
+except ImportError:  # QGIS always ships numpy
     np = None
 try:
     from matplotlib.figure import Figure
@@ -132,9 +132,9 @@ def fetch_series(coverage, geojson, start, end, attributes=ATTRIBUTES):
             raise RuntimeError('sem resultado do WTSS')
         # the service includes the pixels without data in its statistics. When only part of
         # the polygon has no data, the median is calculated here, without those pixels.
-        misto = any(not _valid(lo, nodata.get(a)) and not _all_nodata(s, i, nodata.get(a))
+        mixed = any(not _valid(lo, nodata.get(a)) and not _all_nodata(s, i, nodata.get(a))
                     for a, s in stats.items() for i, lo in enumerate(s.get('min') or []))
-        if not misto:
+        if not mixed:
             return dates, {a: [float(v) if _valid(v, nodata.get(a)) else None
                                for v in s.get('median') or []] for a, s in stats.items()}
     js = _query('timeseries', coverage, geojson, start, end, attributes)
@@ -565,7 +565,7 @@ class TimeSeriesPanel(QWidget):
         """'BDC image on the map' + every other raster layer of the project."""
         if sip.isdeleted(self.combo_img):
             return
-        atual = self.combo_img.currentData()
+        current = self.combo_img.currentData()
         self.combo_img.blockSignals(True)
         self.combo_img.clear()
         self.combo_img.addItem('Imagem do BDC ligada no mapa', None)
@@ -573,10 +573,10 @@ class TimeSeriesPanel(QWidget):
             if (isinstance(lyr, QgsRasterLayer) and lyr.isValid()
                     and lyr.customProperty(IMAGES_PROP) is None):
                 self.combo_img.addItem(lyr.name(), lyr.id())
-        i = self.combo_img.findData(atual)
+        i = self.combo_img.findData(current)
         self.combo_img.setCurrentIndex(i if i >= 0 else 0)
         self.combo_img.blockSignals(False)
-        if atual is not None and i < 0:
+        if current is not None and i < 0:
             self._on_image_changed()
 
     def _on_image_changed(self, *_):
@@ -683,7 +683,7 @@ class TimeSeriesPanel(QWidget):
         if not self._attrs_loaded:
             cov = self.combo_cov.currentText()
 
-            def prontas(_res, _err):
+            def on_loaded(_res, _err):
                 self._attrs_loaded = True
                 self._job = None
                 self._fill_attributes()
@@ -691,7 +691,7 @@ class TimeSeriesPanel(QWidget):
             self.lbl_status.setText(f'Consultando o WTSS ({cov})')
             # bands and no data values, kept in the module caches and read by the next tasks
             self._job = workers.Job({'b': (coverage_attributes, cov), 'n': (nodata_values, cov)},
-                                    on_done=prontas)
+                                    on_done=on_loaded)
             return
         cov, attrs = self.combo_cov.currentText(), self.wanted_attributes()
         start, end = self._period()
@@ -720,29 +720,29 @@ class TimeSeriesPanel(QWidget):
         if not tasks:
             self._fetch_done(jobs, {}, cov, start, end)
             return
-        nome = ', '.join(attrs) or '-'
+        name = ', '.join(attrs) or '-'
 
-        def progresso(done, total):
-            self.lbl_status.setText(f'Consultando o WTSS ({cov}, {nome}): {done} de {total} amostra(s)')
+        def progress(done, total):
+            self.lbl_status.setText(f'Consultando o WTSS ({cov}, {name}): {done} de {total} amostra(s)')
 
-        def fim(_results, errors):
+        def on_finished(_results, errors):
             self._job = None
-            falhas = [(s, k) for s, k in jobs if k in errors]
+            failed = [(s, k) for s, k in jobs if k in errors]
             # WTSS still failing after the retries: the series is read from the image files of
             # the same cube shown on the map (S2-16D only)
-            if falhas and cov == SPECTRAL_COVERAGE:
-                self._series_from_images(falhas, jobs, errors, cov, start, end)
+            if failed and cov == SPECTRAL_COVERAGE:
+                self._series_from_images(failed, jobs, errors, cov, start, end)
             else:
                 self._fetch_done(jobs, errors, cov, start, end)
         # each series enters the cache as it arrives, so a replaced query loses nothing
-        self._job = workers.Job(tasks, on_done=fim, on_progress=progresso,
+        self._job = workers.Job(tasks, on_done=on_finished, on_progress=progress,
                                 on_result=lambda k, v: self._keep(self._cache, k, v))
 
     def _fetch_done(self, jobs, errors, cov, start, end):
-        erros = []
+        failures = []
         for s, key in jobs:
             if key not in self._cache:
-                erros.append(f'{s["id"]}: {errors.get(key) or "sem dados"}')
+                failures.append(f'{s["id"]}: {errors.get(key) or "sem dados"}')
                 continue
             dates, values = self._cache[key]
             old = self._series.get(s['id'])
@@ -757,8 +757,8 @@ class TimeSeriesPanel(QWidget):
             msg += (f' WTSS indisponível: {self._from_images} série(s) lida(s) direto das imagens '
                     'do BDC.')
             self._from_images = 0
-        if erros:
-            msg += f' {len(erros)} erro(s): {erros[0]}'
+        if failures:
+            msg += f' {len(failures)} erro(s): {failures[0]}'
         self.lbl_status.setText(msg + self._note)
         self.redraw()
 
@@ -795,20 +795,20 @@ class TimeSeriesPanel(QWidget):
         if not tasks:
             self._spectral_done(d, 0, [])
             return
-        erros = []
+        failures = []
 
-        def guarda(sid, sp, n):
+        def store_spectrum(sid, sp, n):
             self._keep(self._spec_cache, todo[sid][1], (d, sp, n))
             self._spectra[sid] = (d, sp, n)
 
-        def progresso(done, total):
+        def progress(done, total):
             self.lbl_spec.setText(f'Assinatura espectral: consultando o WTSS ({_br(d)}), '
                                   f'{done} de {total} amostra(s)')
 
-        def fim(results, errors):
+        def on_finished(results, errors):
             self._job_spec = None
-            erros.extend(f'WTSS: {e}' for e in errors.values())
-            resto = []
+            failures.extend(f'WTSS: {e}' for e in errors.values())
+            rest = []
             for sid in todo:
                 dates, vals = results.get(sid, ([], {}))
                 sp = None
@@ -816,31 +816,31 @@ class TimeSeriesPanel(QWidget):
                     i = dates.index(da)
                     sp = {b: (vals.get(b) or [None] * len(dates))[i] for b in bands}
                 if sp and any(sp.get(b) is not None for b, _, _ in SPECTRAL_BANDS):
-                    guarda(sid, sp, npx[sid])
+                    store_spectrum(sid, sp, npx[sid])
                 else:
-                    resto.append(sid)
-            if not resto:
-                self._spectral_done(d, 0, erros)
+                    rest.append(sid)
+            if not rest:
+                self._spectral_done(d, 0, failures)
                 return
             # WTSS unavailable: the image files (slower), one task per band
-            wkts = [self._wkt(todo[sid][0]) for sid in resto]
+            wkts = [self._wkt(todo[sid][0]) for sid in rest]
 
-            def prog2(done, total):
+            def on_images_progress(done, total):
                 self.lbl_spec.setText(f'Assinatura espectral: lendo a imagem de {_br(d)} '
                                       f'({done} de {total} arquivos)')
 
-            def fim2(values, errs2):
+            def on_images_finished(values, errs2):
                 self._job_spec = None
-                erros.extend(f'{b}: {explain(e)}' for b, e in errs2.items())
-                for i, sid in enumerate(resto):
+                failures.extend(f'{b}: {explain(e)}' for b, e in errs2.items())
+                for i, sid in enumerate(rest):
                     col = {b: values[b][i] if b in values else (None, 0) for b in bands}
                     sp = {b: v[0] for b, v in col.items()}
                     if any(sp.get(b) is not None for b, _, _ in SPECTRAL_BANDS):
-                        guarda(sid, sp, max(col[b][1] for b, _, _ in SPECTRAL_BANDS))
-                self._spectral_done(d, len(resto), erros)
+                        store_spectrum(sid, sp, max(col[b][1] for b, _, _ in SPECTRAL_BANDS))
+                self._spectral_done(d, len(rest), failures)
             self._job_spec = workers.Job({b: (read_band_values, tile, d, b, wkts) for b in bands}, 'gdal',
-                                         on_done=fim2, on_progress=prog2)
-        self._job_spec = workers.Job(tasks, on_done=fim, on_progress=progresso)
+                                         on_done=on_images_finished, on_progress=on_images_progress)
+        self._job_spec = workers.Job(tasks, on_done=on_finished, on_progress=progress)
 
     @staticmethod
     def _wkt(s):
@@ -851,14 +851,14 @@ class TimeSeriesPanel(QWidget):
             geom.transform(QgsCoordinateTransform(src, dst, QgsProject.instance()))
         return geom.asWkt()
 
-    def _spectral_done(self, d, via_imagem, erros):
+    def _spectral_done(self, d, from_image, failures):
         msg = (f'Assinatura espectral (WTSS) da data da imagem em exibição: S2-16D de {_br(d)}, '
                'bandas de 10 m e 20 m, mediana dos pixels de cada polígono (pontos: o pixel do ponto).')
-        if via_imagem:
-            msg += f' WTSS indisponível: {via_imagem} amostra(s) lida(s) direto da imagem.'
-            erros = [e for e in erros if not e.startswith('WTSS')]
-        if erros:
-            msg += f' {len(erros)} erro(s): {erros[0]}'
+        if from_image:
+            msg += f' WTSS indisponível: {from_image} amostra(s) lida(s) direto da imagem.'
+            failures = [e for e in failures if not e.startswith('WTSS')]
+        if failures:
+            msg += f' {len(failures)} erro(s): {failures[0]}'
         self.lbl_spec.setText(msg)
         self._redraw_spectral()
 
@@ -887,82 +887,82 @@ class TimeSeriesPanel(QWidget):
                 continue
             todo.append(s)
             wkts.append(self._wkt(s))
-        nome, crs = lyr.name(), lyr.crs().toWkt()
+        name, crs = lyr.name(), lyr.crs().toWkt()
 
-        def progresso(done, total):
-            self.lbl_spec.setText(f'Assinatura espectral: lendo "{nome}" ({done} de {total} bandas)')
+        def progress(done, total):
+            self.lbl_spec.setText(f'Assinatura espectral: lendo "{name}" ({done} de {total} bandas)')
 
-        def fim(values, errors):
+        def on_finished(values, errors):
             self._job_spec = None
             for j, s in enumerate(todo):
                 col = {i: values[i][j] if i in values else (None, 0) for i, _ in self._spec_bands}
                 if any(v[0] is not None for v in col.values()):
-                    sp = (nome, {i: v[0] for i, v in col.items()}, max(v[1] for v in col.values()))
+                    sp = (name, {i: v[0] for i, v in col.items()}, max(v[1] for v in col.values()))
                     self._keep(self._spec_cache, (layer_id, s['id']), sp)
                     self._spectra[s['id']] = sp
-            self._layer_done(samples, nome, n, [f'banda {i}: {e}' for i, e in errors.items()])
+            self._layer_done(samples, name, n, [f'banda {i}: {e}' for i, e in errors.items()])
         if todo:
             self._job_spec = workers.Job(
                 {i: (raster_medians, path, i, wkts, None, None, crs) for i, _ in self._spec_bands},
-                'gdal', on_done=fim, on_progress=progresso)
+                'gdal', on_done=on_finished, on_progress=progress)
         else:
-            self._layer_done(samples, nome, n, [])
+            self._layer_done(samples, name, n, [])
 
-    def _layer_done(self, samples, nome, n, erros):
-        fora = [s['id'] for s in samples if s['id'] not in self._spectra]
-        msg = (f'Assinatura espectral de "{nome}" ({n} banda(s)). Quadrados e polígonos: mediana '
+    def _layer_done(self, samples, name, n, failures):
+        excluded = [s['id'] for s in samples if s['id'] not in self._spectra]
+        msg = (f'Assinatura espectral de "{name}" ({n} banda(s)). Quadrados e polígonos: mediana '
                'dos pixels com centro dentro da amostra; pontos: o pixel do ponto.')
-        if fora:
-            msg += f' Fora da imagem ou sem dado: {", ".join(str(x) for x in fora)}.'
-        if erros:
-            msg += f' {len(erros)} erro(s): {erros[0]}'
+        if excluded:
+            msg += f' Fora da imagem ou sem dado: {", ".join(str(x) for x in excluded)}.'
+        if failures:
+            msg += f' {len(failures)} erro(s): {failures[0]}'
         self.lbl_spec.setText(msg)
         self._redraw_spectral()
 
-    def _series_from_images(self, falhas, jobs, errors, cov, start, end):
+    def _series_from_images(self, failed, jobs, errors, cov, start, end):
         """
         Time series of the samples the WTSS did not answer, read from the S2-16D image files (one
         file per date and band; only the pixels of the samples are downloaded, median of each
         polygon). Samples are handled in groups of the same tile, one group after the other.
         """
-        if not falhas:
+        if not failed:
             self._fetch_done(jobs, errors, cov, start, end)
             return
         wanted = set(self.wanted_attributes())
-        c0 = self._centre(falhas[0][0])
+        c0 = self._centre(failed[0][0])
         self.lbl_status.setText('WTSS indisponível: buscando as imagens do BDC do período')
 
-        def com_itens(res, err):
+        def with_items(res, err):
             self._job = None
             items = res.get('i')
             if not items:
                 if 'i' in err:
-                    errors.update({k: err['i'] for _, k in falhas})
+                    errors.update({k: err['i'] for _, k in failed})
                 self._fetch_done(jobs, errors, cov, start, end)
                 return
             x0, y0, x1, y1 = items[0][2] or (-180, -90, 180, 90)
-            grupo = []
-            for s, k in falhas:
+            batch = []
+            for s, k in failed:
                 x, y = self._centre(s)
                 if x0 <= x <= x1 and y0 <= y <= y1:
-                    grupo.append((s, k))
-            grupo = grupo or falhas[:1]
-            restantes = [r for r in falhas if r not in grupo]
+                    batch.append((s, k))
+            batch = batch or failed[:1]
+            remaining = [r for r in failed if r not in batch]
             # only the checked bands/indices (each one is a file per date)
-            attrs = sorted({a for _, k in grupo for a in k[1] if a in wanted} or
-                           {a for _, k in grupo for a in k[1]})
-            wkts = [self._wkt(s) for s, _ in grupo]
+            attrs = sorted({a for _, k in batch for a in k[1] if a in wanted} or
+                           {a for _, k in batch for a in k[1]})
+            wkts = [self._wkt(s) for s, _ in batch]
             tasks = {(i, a): (raster_medians, vsicurl(it[3][a]), 1, wkts, REFLECTANCE_SCALE, 0.0)
                      for i, it in enumerate(items) for a in attrs if it[3].get(a)}
 
-            def progresso(done, total):
+            def progress(done, total):
                 self.lbl_status.setText(f'WTSS indisponível: lendo as imagens do BDC '
                                         f'({done} de {total} arquivos)')
 
-            def fim(res2, _err2):
+            def on_finished(res2, _err2):
                 self._job = None
                 dates = [date.fromisoformat(it[0][:10]) for it in items]
-                for j, (s, key) in enumerate(grupo):
+                for j, (s, key) in enumerate(batch):
                     values = {}
                     for a in attrs:
                         vals = [res2[(i, a)][j][0] if (i, a) in res2 else None for i in range(len(items))]
@@ -970,12 +970,12 @@ class TimeSeriesPanel(QWidget):
                     if any(v is not None for vs in values.values() for v in vs):
                         self._keep(self._cache, key, (dates, values))
                         self._from_images += 1
-                self._series_from_images(restantes, jobs, errors, cov, start, end)
+                self._series_from_images(remaining, jobs, errors, cov, start, end)
             if tasks:
-                self._job = workers.Job(tasks, 'gdal', on_done=fim, on_progress=progresso)
+                self._job = workers.Job(tasks, 'gdal', on_done=on_finished, on_progress=progress)
             else:
-                self._series_from_images(restantes, jobs, errors, cov, start, end)
-        self._job = workers.Job({'i': (cube_items, c0[0], c0[1], start, end)}, on_done=com_itens)
+                self._series_from_images(remaining, jobs, errors, cov, start, end)
+        self._job = workers.Job({'i': (cube_items, c0[0], c0[1], start, end)}, on_done=with_items)
 
     @staticmethod
     def _centre(s):
@@ -1048,7 +1048,7 @@ class TimeSeriesPanel(QWidget):
         window, order = self.spin_window.value(), self.spin_order.value()
         if window % 2 == 0:
             window += 1
-        sozinha = self._focus is not None
+        is_single = self._focus is not None
         shown = 0
         for s in self._visible_samples():
             dates, values = self._series.get(s['id'], (None, {}))
@@ -1061,20 +1061,20 @@ class TimeSeriesPanel(QWidget):
                 xs = [d for d, v in zip(dates, vals) if v is not None]
                 ys = [v for v in vals if v is not None]
                 ax.plot(xs, ys, color=color, alpha=0.45 if self.chk_sg.isChecked() else 0.9,
-                        linewidth=1.0 if sozinha else 0.8, marker='o',
-                        markersize=3.5 if sozinha else 2.5,
-                        label=('original' if sozinha else None) if self.chk_sg.isChecked() else label)
+                        linewidth=1.0 if is_single else 0.8, marker='o',
+                        markersize=3.5 if is_single else 2.5,
+                        label=('original' if is_single else None) if self.chk_sg.isChecked() else label)
             if self.chk_sg.isChecked():
                 smooth = savitzky_golay(vals, window, order)
                 if smooth is not None:
-                    ax.plot(dates, smooth, color=color, linewidth=2.4 if sozinha else 1.8,
-                            label=f'Savitzky-Golay ({window}, {order})' if sozinha else label)
+                    ax.plot(dates, smooth, color=color, linewidth=2.4 if is_single else 1.8,
+                            label=f'Savitzky-Golay ({window}, {order})' if is_single else label)
             shown += 1
         if self.analysis_date:
             ax.axvline(self.analysis_date, color='#DC2626', linestyle='--', linewidth=1)
             ax.text(self.analysis_date, 0.98, 'data de análise ', color='#DC2626', fontsize=7,
                     va='top', ha='right', transform=ax.get_xaxis_transform())
-        if sozinha:
+        if is_single:
             s = next((x for x in self._samples if x['id'] == self._focus), None)
             if s is not None:
                 ax.set_title(f'{s["id"]} · {s["label"]}', fontsize=8, color='#888888')
@@ -1088,7 +1088,7 @@ class TimeSeriesPanel(QWidget):
         if mdates is not None:
             ax.xaxis.set_major_formatter(mdates.DateFormatter('%m/%Y'))
         if shown:
-            ax.legend(fontsize=6, loc='lower left', ncol=1 if sozinha else 2)
+            ax.legend(fontsize=6, loc='lower left', ncol=1 if is_single else 2)
         else:
             ax.text(0.5, 0.5, 'Nenhuma série carregada', ha='center', va='center',
                     transform=ax.transAxes, color='#8A93A2', fontsize=9)
@@ -1131,9 +1131,9 @@ class TimeSeriesPanel(QWidget):
         if s is not None:
             extra = '' if self._focus is not None or len(vis) == 1 else ' (clique numa amostra da lista para trocar)'
             ax.set_title(f'{s["id"]} · {s["label"]}{extra}', fontsize=8, color='#888888')
-        com_indice = any(is_index(n) for n in self.wanted_attributes())
-        ax.set_ylabel('Reflectância / índice' if com_indice else 'Reflectância', fontsize=8)
-        if com_indice:
+        with_index = any(is_index(n) for n in self.wanted_attributes())
+        ax.set_ylabel('Reflectância / índice' if with_index else 'Reflectância', fontsize=8)
+        if with_index:
             ax.set_ylim(_index_floor(ax), 1.0)
         else:
             ax.set_ylim(bottom=0)
@@ -1163,19 +1163,19 @@ class TimeSeriesPanel(QWidget):
             pass
         w_px = max(ax.get_position().width * fig.get_figwidth() * fig.dpi, 50.0)
         px_nm = w_px / (2260 - 420)
-        nome_px = 6 * 1.3 * fig.dpi / 72 + 2      # a vertical 6 pt name is ~1.3 lines wide
+        name_px = 6 * 1.3 * fig.dpi / 72 + 2      # a vertical 6 pt name is ~1.3 lines wide
         # positions in pixels from the left of the chart
-        alvo = [(x - 420) * px_nm for x in xs]
+        targets = [(x - 420) * px_nm for x in xs]
         pos = []
-        for a in alvo:
-            pos.append(max(a, pos[-1] + nome_px) if pos else a)
-        excesso = pos[-1] - min(alvo[-1], w_px - nome_px / 2)
-        if excesso > 0:
-            pos = [p - excesso for p in pos]
+        for a in targets:
+            pos.append(max(a, pos[-1] + name_px) if pos else a)
+        excess = pos[-1] - min(targets[-1], w_px - name_px / 2)
+        if excess > 0:
+            pos = [p - excess for p in pos]
             for i in range(len(pos) - 1, 0, -1):
-                pos[i - 1] = min(pos[i - 1], pos[i] - nome_px)
+                pos[i - 1] = min(pos[i - 1], pos[i] - name_px)
         pt_por_px = 72 / fig.dpi
-        for x, a, p, (b, nm, _) in zip(xs, alvo, pos, SPECTRAL_BANDS):
+        for x, a, p, (b, nm, _) in zip(xs, targets, pos, SPECTRAL_BANDS):
             dx = (p - a) * pt_por_px
             ax.annotate(f'{b} {nm}', xy=(x, 0), xycoords=('data', 'axes fraction'),
                         xytext=(dx, -4), textcoords='offset points',
@@ -1199,7 +1199,7 @@ class TimeSeriesPanel(QWidget):
         # BDC: x in nanometres (spacing proportional to the wavelength); user image: band order
         xs = list(range(len(keys))) if custom else [nm for _, nm, _ in SPECTRAL_BANDS]
         shown = 0
-        h_amostra, h_idx = [], {i: [] for i in SPECTRAL_INDICES}
+        h_sample, h_idx = [], {i: [] for i in SPECTRAL_INDICES}
         for s in self._visible_samples():
             sp = self._spectra.get(s['id'])
             if not sp:
@@ -1215,7 +1215,7 @@ class TimeSeriesPanel(QWidget):
             npx = sp[2] if len(sp) > 2 else 1
             line, = ax.plot(px, py, color=color, linewidth=1.8, marker='o', markersize=3.5,
                             label=f'{s["id"]} · {s["label"]} ({npx} px)')
-            h_amostra.append(line)
+            h_sample.append(line)
             if not custom:
                 for idx in SPECTRAL_INDICES:
                     v = sp[1].get(idx)
@@ -1237,9 +1237,9 @@ class TimeSeriesPanel(QWidget):
             # them, at fixed distances in points: axis title, then the legend
             ax.set_xlabel('Comprimento de onda (nm)', fontsize=7, labelpad=_BAND_LABEL_PT + 4)
         elif xs:
-            passo = max(1, len(xs) // 12)
-            ax.set_xticks(xs[::passo])
-            ax.set_xticklabels([str(lb)[:14] for lb in labels[::passo]], fontsize=6.5,
+            step = max(1, len(xs) // 12)
+            ax.set_xticks(xs[::step])
+            ax.set_xticklabels([str(lb)[:14] for lb in labels[::step]], fontsize=6.5,
                                rotation=0 if not custom or len(xs) <= 6 else 45,
                                ha='center' if not custom or len(xs) <= 6 else 'right')
             ax.set_xlim(-0.5, len(xs) - 0.5)
@@ -1256,9 +1256,9 @@ class TimeSeriesPanel(QWidget):
             if shown:
                 # legend below the axis title, at a fixed distance (points) from the chart bottom:
                 # samples only (NDVI and NBR are in the boxes)
-                desce = ScaledTranslation(0, -(_BAND_LABEL_PT + 3 + 4 + 12) / 72, self.fig_spec.dpi_scale_trans)
-                ax.legend(handles=h_amostra, fontsize=6, loc='upper center', bbox_to_anchor=(0.5, 0),
-                          bbox_transform=ax.transAxes + desce, ncol=2, frameon=False,
+                shift_down = ScaledTranslation(0, -(_BAND_LABEL_PT + 3 + 4 + 12) / 72, self.fig_spec.dpi_scale_trans)
+                ax.legend(handles=h_sample, fontsize=6, loc='upper center', bbox_to_anchor=(0.5, 0),
+                          bbox_transform=ax.transAxes + shift_down, ncol=2, frameon=False,
                           handletextpad=0.4, columnspacing=1.2)
             self._band_labels(ax, xs)
         if shown and not custom:
@@ -1276,7 +1276,7 @@ class TimeSeriesPanel(QWidget):
             char_px = fs * 0.62 * fig.dpi / 72          # bold digits/letters, a bit generous
             max_chars = max(int(w_ax * 0.93 / char_px), 14)
             vis = [s for s in self._visible_samples() if self._spectra.get(s['id'])]
-            textos = []
+            texts = []
             for idx in SPECTRAL_INDICES:
                 partes = []
                 for s in vis:
@@ -1284,28 +1284,28 @@ class TimeSeriesPanel(QWidget):
                     txt = f'{v:.2f}'.replace('.', ',') if v is not None else 's/d'
                     partes.append(txt if len(vis) == 1 else f'{s["id"]}: {txt}')
                 # several samples: break the line before it leaves the chart
-                linhas, atual = [], f'{idx}: '
+                lines, current = [], f'{idx}: '
                 for i, p in enumerate(partes):
-                    cand = atual + ('' if i == 0 else '   ') + p
+                    cand = current + ('' if i == 0 else '   ') + p
                     if i and len(cand) > max_chars:
-                        linhas.append(atual)
-                        atual = ' ' * (len(idx) + 2) + p
+                        lines.append(current)
+                        current = ' ' * (len(idx) + 2) + p
                     else:
-                        atual = cand
-                linhas.append(atual)
-                textos.append('\n'.join(linhas))
+                        current = cand
+                lines.append(current)
+                texts.append('\n'.join(lines))
             # free space on top for the boxes, so they never cover the lines
-            linha_px = fs * 1.2 * fig.dpi / 72
+            line_px = fs * 1.2 * fig.dpi / 72
             pad_px = fs * 0.35 * 2 * fig.dpi / 72 + 4
             if len(vis) == 1:
-                caixas_px = linha_px + pad_px
+                boxes_px = line_px + pad_px
             else:
-                caixas_px = sum(t.count('\n') + 1 for t in textos) * linha_px + len(textos) * pad_px
-            frac = min((caixas_px + 0.04 * h_ax + 6) / h_ax, 0.75)
+                boxes_px = sum(t.count('\n') + 1 for t in texts) * line_px + len(texts) * pad_px
+            frac = min((boxes_px + 0.04 * h_ax + 6) / h_ax, 0.75)
             top = max((max(l.get_ydata()) for l in ax.get_lines() if len(l.get_ydata())), default=1.0)
             ax.set_ylim(0, top / (1 - frac))
             prev = None
-            for k, (idx, txt) in enumerate(zip(SPECTRAL_INDICES, textos)):
+            for k, (idx, txt) in enumerate(zip(SPECTRAL_INDICES, texts)):
                 box = dict(boxstyle='round,pad=0.35', facecolor=INDEX_COLORS[idx], edgecolor='none', alpha=0.95)
                 kw = dict(fontsize=fs, fontweight='bold', color='white', ha='left', bbox=box)
                 if prev is None:

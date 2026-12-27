@@ -41,43 +41,37 @@ from qgis.PyQt.QtCore import QMetaType, QVariant
 from qgis.core import (
     QgsVectorLayer, QgsVectorFileWriter, QgsCoordinateTransformContext,
     QgsCoordinateReferenceSystem, QgsFeature, QgsGeometry, QgsField, QgsFields,
-    QgsWkbTypes, QgsSettings, NULL, Qgis,
+    QgsSettings, NULL, Qgis,
 )
 
 try:
-    from .db_config import PACOTES_DIR
-except Exception:  # pragma: no cover
-    PACOTES_DIR = ''
+    from .db_config import PACKAGES_DIR
+except Exception:
+    PACKAGES_DIR = ''
 
 SCHEMA_VERSION = '1'
 CRS_AUTHID = 'EPSG:4674'
 
-LYR_CELULAS = 'celulas'
+LYR_CELLS = 'celulas'
 LYR_TILE = 'tile'
-LYR_AMOSTRAS = 'amostras'
-LYR_PONTOS = 'pontos'
-LYR_MASCARA = 'mascara'
+LYR_SAMPLES = 'amostras'
+LYR_POINTS = 'pontos'
+LYR_MASK = 'mascara'
 
-STATUS_PENDENTE = 'pendente'
-STATUS_ENVIADA = 'enviada'
-STATUS_ALTERADA = 'alterada'
+STATUS_PENDING = 'pendente'
+STATUS_SENT = 'enviada'
+STATUS_CHANGED = 'alterada'
 
-PKG_EM_ANDAMENTO = 'em_andamento'
-PKG_FINALIZADO = 'finalizado'
-PKG_LIMPO = 'limpo'
+PKG_IN_PROGRESS = 'em_andamento'
+PKG_FINISHED = 'finalizado'
+PKG_CLEARED = 'limpo'
 
 # fields of the API 'output' collection (table order)
-CAMPOS_API = ['label', 'analyst', 'biome', 'date', 'prodes', 'area_m2', 'px_size',
+API_FIELDS = ['label', 'analyst', 'biome', 'date', 'prodes', 'area_m2', 'px_size',
               'window_px', 'ecoregion', 'tile', 'audit', 'label_audit']
 
-# extra fields a project may send (API_PROJECTS[...]['campos'])
-CAMPOS_EXTRA = ['data_ref', 'tipo_geom']
-
-# local control fields (never sent to the API)
-CAMPOS_CONTROLE = ['cell_oid', 'api_fid', 'sync_status', 'created_at', 'sent_at']
-
 _FIELDS = {
-    LYR_CELULAS: [
+    LYR_CELLS: [
         ('cell_oid', 'string', 150), ('tile', 'string', 150), ('fase', 'string', 20),
         ('analyst', 'string', 100), ('status', 'string', 20),
         ('locked_at', 'datetime', 0), ('finished_at', 'datetime', 0),
@@ -85,7 +79,7 @@ _FIELDS = {
     LYR_TILE: [
         ('tile', 'string', 150),
     ],
-    LYR_AMOSTRAS: [
+    LYR_SAMPLES: [
         ('label', 'string', 150), ('analyst', 'string', 100), ('biome', 'string', 50),
         ('date', 'date', 0), ('prodes', 'string', 10), ('area_m2', 'double', 0),
         ('px_size', 'integer', 0), ('window_px', 'integer', 0), ('ecoregion', 'string', 150),
@@ -95,9 +89,9 @@ _FIELDS = {
         ('created_at', 'datetime', 0), ('sent_at', 'datetime', 0),
     ],
 }
-_FIELDS[LYR_PONTOS] = _FIELDS[LYR_AMOSTRAS]
-_FIELDS[LYR_MASCARA] = [('origem', 'string', 40), ('ano', 'integer', 0), ('classe', 'string', 60)]
-_GEOM_TYPES = {LYR_PONTOS: Qgis.WkbType.Point, LYR_MASCARA: Qgis.WkbType.MultiPolygon}
+_FIELDS[LYR_POINTS] = _FIELDS[LYR_SAMPLES]
+_FIELDS[LYR_MASK] = [('origem', 'string', 40), ('ano', 'integer', 0), ('classe', 'string', 60)]
+_GEOM_TYPES = {LYR_POINTS: Qgis.WkbType.Point, LYR_MASK: Qgis.WkbType.MultiPolygon}
 
 _QTYPES = {
     'string': (QMetaType.Type.QString, 'String'),
@@ -107,8 +101,8 @@ _QTYPES = {
     'datetime': (QMetaType.Type.QDateTime, 'DateTime'),
 }
 
-_SETTINGS_PACOTES = 'SampleDesign/pacotes_vs_pantanal'
-_SETTINGS_ULTIMA_PASTA = 'SampleDesign/pacotes_vs_pantanal_ultima_pasta'
+_SETTINGS_PACKAGES = 'SampleDesign/pacotes_vs_pantanal'
+_SETTINGS_LAST_DIR = 'SampleDesign/pacotes_vs_pantanal_ultima_pasta'
 
 
 def _now():
@@ -144,15 +138,15 @@ def py_value(v):
 # ═══════════════════════════════════════════════════════════════════════
 # Suggested paths and registry of packages in progress (paths only)
 # ═══════════════════════════════════════════════════════════════════════
-def suggested_filename(username, tile, fase, prodes=False, nome=None):
+def suggested_filename(username, tile, stage, prodes=False, name=None):
     """Default package name (user and phase are stored inside): workspace_doutorado_<tile>
     for the doutorado mode, workspace_<nome>_<tile> when the project names its packages,
     workspace_prodes_<tile> for Prodes projects, otherwise workspace_<tile>. The names never
     collide, so one never replaces the other."""
-    if fase == 'disciplina':
+    if stage == 'disciplina':
         return f'workspace_doutorado_{_slug(tile)}.gpkg'
-    if nome:
-        return f'workspace_{nome}_{_slug(tile)}.gpkg'
+    if name:
+        return f'workspace_{name}_{_slug(tile)}.gpkg'
     if prodes:
         return f'workspace_prodes_{_slug(tile)}.gpkg'
     return f'workspace_{_slug(tile)}.gpkg'
@@ -160,7 +154,7 @@ def suggested_filename(username, tile, fase, prodes=False, nome=None):
 
 def default_dir():
     """Suggested save folder: last used, PACOTES_DIR or Documents."""
-    for d in (QgsSettings().value(_SETTINGS_ULTIMA_PASTA, '', type=str), PACOTES_DIR,
+    for d in (QgsSettings().value(_SETTINGS_LAST_DIR, '', type=str), PACKAGES_DIR,
               os.path.join(os.path.expanduser('~'), 'Documents'),
               os.path.join(os.path.expanduser('~'), 'Documentos'),
               os.path.expanduser('~')):
@@ -172,11 +166,11 @@ def default_dir():
 def remember_dir(path):
     d = os.path.dirname(os.path.abspath(path))
     if os.path.isdir(d):
-        QgsSettings().setValue(_SETTINGS_ULTIMA_PASTA, d)
+        QgsSettings().setValue(_SETTINGS_LAST_DIR, d)
 
 
 def _registry_load():
-    raw = QgsSettings().value(_SETTINGS_PACOTES, '[]', type=str)
+    raw = QgsSettings().value(_SETTINGS_PACKAGES, '[]', type=str)
     try:
         data = json.loads(raw or '[]')
         return [r for r in data if isinstance(r, dict) and r.get('path')]
@@ -185,13 +179,13 @@ def _registry_load():
 
 
 def _registry_save(items):
-    QgsSettings().setValue(_SETTINGS_PACOTES, json.dumps(items))
+    QgsSettings().setValue(_SETTINGS_PACKAGES, json.dumps(items))
 
 
-def registry_add(path, username, tile, fase):
+def registry_add(path, username, tile, stage):
     path = os.path.abspath(path)
     items = [r for r in _registry_load() if os.path.abspath(r['path']) != path]
-    items.append({'path': path, 'username': username, 'tile': str(tile), 'fase': fase})
+    items.append({'path': path, 'username': username, 'tile': str(tile), 'fase': stage})
     _registry_save(items)
 
 
@@ -200,12 +194,12 @@ def registry_remove(path):
     _registry_save([r for r in _registry_load() if os.path.abspath(r['path']) != path])
 
 
-def registry_find(username, tile, fase):
+def registry_find(username, tile, stage):
     """Package in progress for this task, if the file still exists."""
     for r in reversed(_registry_load()):
         if (r.get('username') == username and str(r.get('tile')) == str(tile)
-                and r.get('fase') == fase and os.path.exists(r['path'])):
-            if WorkPackage(r['path']).get_meta('status', PKG_EM_ANDAMENTO) == PKG_EM_ANDAMENTO:
+                and r.get('fase') == stage and os.path.exists(r['path'])):
+            if WorkPackage(r['path']).get_meta('status', PKG_IN_PROGRESS) == PKG_IN_PROGRESS:
                 return r['path']
     return None
 
@@ -214,7 +208,7 @@ def registry_latest():
     """Most recent package in progress on this computer (or None)."""
     for r in reversed(_registry_load()):
         if os.path.exists(r['path']) and \
-                WorkPackage(r['path']).get_meta('status', PKG_EM_ANDAMENTO) == PKG_EM_ANDAMENTO:
+                WorkPackage(r['path']).get_meta('status', PKG_IN_PROGRESS) == PKG_IN_PROGRESS:
             return r['path']
     return None
 
@@ -253,8 +247,8 @@ class WorkPackage:
             try:
                 if wp.exists() and wp.get_meta('fase') == 'disciplina':
                     continue   # disciplina packages do not depend on the API cells
-                if wp.exists() and wp.get_meta('status', PKG_EM_ANDAMENTO) == PKG_EM_ANDAMENTO:
-                    wp.set_meta({'status': PKG_LIMPO, 'limpo_em': _now()})
+                if wp.exists() and wp.get_meta('status', PKG_IN_PROGRESS) == PKG_IN_PROGRESS:
+                    wp.set_meta({'status': PKG_CLEARED, 'limpo_em': _now()})
                     n += 1
             except sqlite3.Error:
                 pass
@@ -267,27 +261,27 @@ class WorkPackage:
         Marks as 'limpo' this computer's packages in progress that contain any of
         the cells (an admin reset them). Returns the marked paths; files stay put.
         """
-        alvo = {str(c) for c in cell_ids}
-        marcados = []
+        targets = {str(c) for c in cell_ids}
+        marked = []
         for r in _registry_load():
             wp = cls(r['path'])
             try:
-                if not wp.exists() or wp.get_meta('status', PKG_EM_ANDAMENTO) != PKG_EM_ANDAMENTO:
+                if not wp.exists() or wp.get_meta('status', PKG_IN_PROGRESS) != PKG_IN_PROGRESS:
                     continue
                 if wp.get_meta('fase') == 'disciplina':
                     continue   # disciplina packages do not depend on the API cells
-                if alvo & {str(c) for c in wp.cell_ids()}:
-                    wp.set_meta({'status': PKG_LIMPO, 'limpo_em': _now()})
+                if targets & {str(c) for c in wp.cell_ids()}:
+                    wp.set_meta({'status': PKG_CLEARED, 'limpo_em': _now()})
                     registry_remove(wp.path)
-                    marcados.append(wp.path)
+                    marked.append(wp.path)
             except sqlite3.Error:
                 continue
-        return marcados
+        return marked
 
     def cell_ids(self):
         """cell_oid of the cells stored in the package."""
         with self._sql() as con:
-            return [r[0] for r in con.execute(f'SELECT cell_oid FROM {LYR_CELULAS}')]
+            return [r[0] for r in con.execute(f'SELECT cell_oid FROM {LYR_CELLS}')]
 
     def exists(self):
         return os.path.exists(self.path)
@@ -309,14 +303,10 @@ class WorkPackage:
         except sqlite3.Error:
             return False
 
-    def is_package(self):
-        """True if the file is a Sample Design package (has the sessao table)."""
-        return bool(self.get_all_meta().get('schema_version'))
-
-    def matches(self, username, tile, fase):
+    def matches(self, username, tile, stage):
         m = self.get_all_meta()
         return (m.get('username') == username and str(m.get('tile')) == str(tile)
-                and m.get('fase') == fase)
+                and m.get('fase') == stage)
 
     def uri(self, layer_name):
         return f'{self.path}|layername={layer_name}'
@@ -349,17 +339,17 @@ class WorkPackage:
             self.path, fields, _GEOM_TYPES.get(name, Qgis.WkbType.Polygon),
             QgsCoordinateReferenceSystem(CRS_AUTHID),
             QgsCoordinateTransformContext(), opts)
-        erro = writer.hasError() != QgsVectorFileWriter.NoError
+        error = writer.hasError() != QgsVectorFileWriter.NoError
         msg = writer.errorMessage()
         del writer  # closes and flushes the file
-        if erro:
+        if error:
             raise RuntimeError(f'Não foi possível criar a camada "{name}" em {self.path}: {msg}')
 
     def ensure_schema(self, meta=None, points=False, mask=False):
-        existentes = self._layer_names()
-        for name in ((LYR_AMOSTRAS, LYR_CELULAS, LYR_TILE) + ((LYR_PONTOS,) if points else ())
-                     + ((LYR_MASCARA,) if mask else ())):
-            if name not in existentes:
+        existing = self._layer_names()
+        for name in ((LYR_SAMPLES, LYR_CELLS, LYR_TILE) + ((LYR_POINTS,) if points else ())
+                     + ((LYR_MASK,) if mask else ())):
+            if name not in existing:
                 self._create_layer(name)
         with self._sql() as con:
             con.executescript('''
@@ -393,13 +383,13 @@ class WorkPackage:
                     "description, last_change) VALUES (?, 'attributes', ?, ?, "
                     "strftime('%Y-%m-%dT%H:%M:%fZ','now'))", (t, t, desc))
             con.commit()
-        defaults = {'schema_version': SCHEMA_VERSION, 'status': PKG_EM_ANDAMENTO,
+        defaults = {'schema_version': SCHEMA_VERSION, 'status': PKG_IN_PROGRESS,
                     'criado_em': _now()}
-        atual = self.get_all_meta()
-        novos = {k: v for k, v in defaults.items() if k not in atual}
-        novos.update(meta or {})
-        novos['atualizado_em'] = _now()
-        self.set_meta(novos)
+        current = self.get_all_meta()
+        new_items = {k: v for k, v in defaults.items() if k not in current}
+        new_items.update(meta or {})
+        new_items['atualizado_em'] = _now()
+        self.set_meta(new_items)
 
     # ------------------------------------------------------------ session
     def set_meta(self, values):
@@ -422,11 +412,11 @@ class WorkPackage:
     def get_meta(self, key, default=None):
         return self.get_all_meta().get(key, default)
 
-    def log_envio(self, tipo, enviadas=0, atualizadas=0, excluidas=0, erros=0, mensagem=''):
+    def log_upload(self, kind, n_sent=0, n_updated=0, n_removed=0, errors=0, message=''):
         with self._sql() as con:
             con.execute('INSERT INTO envios (data_hora, tipo, enviadas, atualizadas, excluidas, '
                         'erros, mensagem) VALUES (?, ?, ?, ?, ?, ?, ?)',
-                        (_now(), tipo, enviadas, atualizadas, excluidas, erros, mensagem))
+                        (_now(), kind, n_sent, n_updated, n_removed, errors, message))
             con.commit()
 
     # ------------------------------------------------------------ deletions
@@ -452,34 +442,34 @@ class WorkPackage:
         lyr = QgsVectorLayer(self.uri(name), display_name or name, 'ogr')
         return lyr if lyr.isValid() else None
 
-    def upsert_cells(self, cells, tile, fase, analyst):
+    def upsert_cells(self, cells, tile, stage, analyst):
         """cells: list of (cell_oid, wkt). Adds the missing ones, reopens the others."""
-        lyr = self.open_layer(LYR_CELULAS)
+        lyr = self.open_layer(LYR_CELLS)
         if lyr is None:
             raise RuntimeError('Camada de células inválida no pacote.')
-        existentes = {}
+        existing = {}
         for f in lyr.getFeatures():
-            existentes[f['cell_oid']] = f.id()
-        novos, reabrir = [], {}
+            existing[f['cell_oid']] = f.id()
+        new_items, to_reopen = [], {}
         idx_status = lyr.fields().indexOf('status')
         for oid, wkt in cells:
-            if oid in existentes:
-                reabrir[existentes[oid]] = {idx_status: 'bloqueada'}
+            if oid in existing:
+                to_reopen[existing[oid]] = {idx_status: 'bloqueada'}
                 continue
             feat = QgsFeature(lyr.fields())
             feat.setGeometry(QgsGeometry.fromWkt(wkt))
             feat['cell_oid'] = oid
             feat['tile'] = tile
-            feat['fase'] = fase
+            feat['fase'] = stage
             feat['analyst'] = analyst
             feat['status'] = 'bloqueada'
             feat['locked_at'] = _now()
-            novos.append(feat)
-        if novos:
-            lyr.dataProvider().addFeatures(novos)
-        if reabrir:
-            lyr.dataProvider().changeAttributeValues(reabrir)
-        return len(novos)
+            new_items.append(feat)
+        if new_items:
+            lyr.dataProvider().addFeatures(new_items)
+        if to_reopen:
+            lyr.dataProvider().changeAttributeValues(to_reopen)
+        return len(new_items)
 
     def set_tile(self, tile, wkt):
         lyr = self.open_layer(LYR_TILE)
@@ -494,30 +484,30 @@ class WorkPackage:
         lyr.dataProvider().addFeatures([feat])
 
     def mark_cells_finished(self, cell_ids):
-        lyr = self.open_layer(LYR_CELULAS)
+        lyr = self.open_layer(LYR_CELLS)
         if lyr is None:
             return
         i_status = lyr.fields().indexOf('status')
         i_fin = lyr.fields().indexOf('finished_at')
-        alvo = set(cell_ids)
+        targets = set(cell_ids)
         changes = {f.id(): {i_status: 'finalizada', i_fin: _now()}
-                   for f in lyr.getFeatures() if f['cell_oid'] in alvo}
+                   for f in lyr.getFeatures() if f['cell_oid'] in targets}
         if changes:
             lyr.dataProvider().changeAttributeValues(changes)
 
     def locked_cells(self):
-        lyr = self.open_layer(LYR_CELULAS)
+        lyr = self.open_layer(LYR_CELLS)
         if lyr is None:
             return []
         return [(f['cell_oid'], f.geometry().asWkt()) for f in lyr.getFeatures()
                 if f['status'] == 'bloqueada']
 
-    def known_api_fids(self, amostras_layer):
-        idx = amostras_layer.fields().indexOf('api_fid')
+    def known_api_fids(self, samples_layer):
+        idx = samples_layer.fields().indexOf('api_fid')
         out = set()
         if idx < 0:
             return out
-        for f in amostras_layer.getFeatures():
+        for f in samples_layer.getFeatures():
             v = py_value(f[idx])
             if v is not None:
                 out.add(int(v))

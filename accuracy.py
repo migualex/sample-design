@@ -1,28 +1,24 @@
 # -*- coding: utf-8 -*-
 # Created by Miguel Alexandre da Cunha
 """
-Accuracy assessment: Olofsson et al. (2014) estimators and reading R models/samples (RDS).
+Map validation by the method of Olofsson et al. (2013, 2014): sampling design, stratified random
+selection and area-weighted accuracy, plus the reading of R models and samples (.rds).
 
-Sections: olofsson, rds (merged in 0.8.7).
+Same methodology and formulas of the Prodes Amazônia scripts (BiomasBR/prodes-amazonia,
+07_validation_samples_stratification.R and 08_validation_accuracy_measurement.R), which use
+sits_sampling_design(), sits_stratified_sampling() and sits_accuracy() of the R package sits.
+No Qt here: everything may run in a worker.
 """
 
-
-# ===========================================================================
-# olofsson
-# ===========================================================================
-#
-# Map validation by the method of Olofsson et al. (2013, 2014): sampling design, stratified
-# random selection and area-weighted accuracy. No Qt here: everything may run in a worker.
-#
-# Same methodology and formulas of the Prodes Amazônia scripts (BiomasBR/prodes-amazonia,
-# 07_validation_samples_stratification.R and 08_validation_accuracy_measurement.R), which use
-# sits_sampling_design(), sits_stratified_sampling() and sits_accuracy() of the R package sits.
-
+import bz2
 import csv
+import gzip
 import json
+import lzma
 import math
 import os
 import re
+import struct
 
 import numpy as np
 from osgeo import gdal, ogr, osr
@@ -642,8 +638,8 @@ def write_tables(path, sheets):
             for j, h in enumerate(header):
                 col = [r[j] for r in rows if r[j] is not None]
                 num = bool(col) and all(isinstance(v, (int, float)) for v in col)
-                inteiro = num and all(isinstance(v, int) for v in col)
-                lyr.CreateField(ogr.FieldDefn(str(h), ogr.OFTInteger64 if inteiro else
+                all_int = num and all(isinstance(v, int) for v in col)
+                lyr.CreateField(ogr.FieldDefn(str(h), ogr.OFTInteger64 if all_int else
                                               ogr.OFTReal if num else ogr.OFTString))
             for r in rows:
                 f = ogr.Feature(lyr.GetLayerDefn())
@@ -742,22 +738,12 @@ def accuracy_tables(acc):
     ]
 
 
-# ===========================================================================
-# rds
-# ===========================================================================
-#
-# Class names of a classification model saved by R (saveRDS), read without R.
-#
+# ═══════════════════════════════════════════════════════════════════════
+# R files (.rds)
+# ═══════════════════════════════════════════════════════════════════════
 # The R serialization format (XDR, versions 2 and 3, compressed with gzip, bzip2 or xz) is read
 # into plain Python objects. A sits model is a function whose environment keeps the vector
 # "labels" (and the training "samples"); a sits samples table has the column "label".
-
-import bz2
-import gzip
-import lzma
-import struct
-
-import numpy as np
 
 # types of the R serialization (src/main/serialize.c)
 _NIL, _SYM, _LIST, _CLO, _ENV, _PROM, _LANG, _SPECIAL, _BUILTIN, _CHAR = 0, 1, 2, 3, 4, 5, 6, 7, 8, 9
@@ -841,7 +827,7 @@ class _Reader:
     def item(self):
         flags = self.int()
         t = flags & 0xFF
-        has_attr, has_tag = bool(flags & (1 << 9)), bool(flags & (1 << 10))
+        has_attr = bool(flags & (1 << 9))
         if t == _REF:
             i = flags >> 8
             return self.refs[(i or self.int()) - 1]

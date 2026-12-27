@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # Created by Miguel Alexandre da Cunha
 #
-# "Validação" tab: draws the validation points (method of Olofsson, see olofsson.py), shows each
+# "Validação" tab: draws the validation points (method of Olofsson, see accuracy.py), shows each
 # one on the reference images, records the label given by the analyst and measures the accuracy.
 #
 # The points live in one GeoPackage. Each label is written to it as soon as it is chosen, so the
@@ -46,7 +46,7 @@ from qgis.gui import QgsVertexMarker
 from . import accuracy
 from . import accuracy as olo   # Olofsson estimators
 from . import workers
-from .db_config import VALIDACAO_ESCALA
+from .db_config import VALIDATION_SCALE
 
 _S = 'SampleDesign/validacao/'
 _MAP_FILTER = 'Mapa classificado (*.gpkg *.tif *.tiff *.shp);;Todos os arquivos (*)'
@@ -525,10 +525,10 @@ class DesignDialog(QDialog):
             return
         areas = self.areas()
         if self.mode == 'areas':
-            faltam = [c for c in self.file_classes if c not in areas]
+            missing = [c for c in self.file_classes if c not in areas]
             self.btn_ok.setEnabled(bool(areas))
             self.lbl.setText(f'Área total: {_num(sum(areas.values()) / 1e4)} ha em {len(areas)} classe(s).{self._hint}' +
-                             (f'\nAtenção: classes dos pontos que não estão no mapa: {", ".join(faltam)}.' if faltam else ''))
+                             (f'\nAtenção: classes dos pontos que não estão no mapa: {", ".join(missing)}.' if missing else ''))
             return
         if len(areas) < 2:
             self.tbl_design.setRowCount(0)
@@ -745,17 +745,17 @@ class AccuracyDialog(QDialog):
         self.setWindowTitle('Acurácia do mapa')
         self.resize(820, 640)
         lay = QVBoxLayout(self)
-        avisos = []
+        warnings = []
         if pending:
-            avisos.append(f'Resultado parcial: ainda há {pending} ponto(s) pendente(s), que não entraram na conta.')
+            warnings.append(f'Resultado parcial: ainda há {pending} ponto(s) pendente(s), que não entraram na conta.')
         if acc.get('fora'):
-            avisos.append('Pontos fora da conta, por não terem classe: ' +
+            warnings.append('Pontos fora da conta, por não terem classe: ' +
                           ', '.join(f'{c.replace("_", " ")} ({n})' for c, n in acc['fora'].items()) + '.')
         if acc['sem_pontos']:
-            avisos.append('Classes do mapa sem nenhum ponto interpretado (entram com acurácia zero na global): ' +
+            warnings.append('Classes do mapa sem nenhum ponto interpretado (entram com acurácia zero na global): ' +
                           ', '.join(acc['sem_pontos']) + '.')
-        if avisos:
-            w = QLabel('\n'.join(avisos))
+        if warnings:
+            w = QLabel('\n'.join(warnings))
             w.setWordWrap(True)
             w.setStyleSheet('color:#B45309; font-weight:600;')
             lay.addWidget(w)
@@ -1115,8 +1115,8 @@ class ValidationPanel(QWidget):
         nav.setSpacing(6)
         self.btn_prev = button('◀ Anterior', lambda: self.step(-1))
         self.btn_next = button('Próximo ▶', lambda: self.step(1))
-        self.btn_pend = button('Pendente', self.next_pending, 'Vai para o próximo ponto sem rótulo.')
-        for b in (self.btn_prev, self.btn_next, self.btn_pend):
+        self.btn_pending = button('Pendente', self.next_pending, 'Vai para o próximo ponto sem rótulo.')
+        for b in (self.btn_prev, self.btn_next, self.btn_pending):
             b.setStyleSheet(t['btn'].replace('padding: 0 12px', 'padding: 0 4px'))
             nav.addWidget(b)
         bl.addLayout(nav)
@@ -1446,12 +1446,12 @@ class ValidationPanel(QWidget):
     def _set_classes(self, points):
         orig = list(dict.fromkeys(p.original for p in points if p.original))
         used = list(dict.fromkeys(p.label for p in points if p.label))
-        tipo = self.meta.get('tipo') or olo.guess_type(self.path)
-        if tipo is None:
-            tipo = olo.DESMAT if {_norm(c) for c in orig} <= {_norm(c) for c in olo.DESMAT_CLASSES} else olo.FULLMAP
-        self.meta['tipo'] = tipo
+        kind = self.meta.get('tipo') or olo.guess_type(self.path)
+        if kind is None:
+            kind = olo.DESMAT if {_norm(c) for c in orig} <= {_norm(c) for c in olo.DESMAT_CLASSES} else olo.FULLMAP
+        self.meta['tipo'] = kind
         base = list(self.meta.get('areas') or {}) or orig
-        if tipo == olo.DESMAT:       # always both classes, with the spelling of the file
+        if kind == olo.DESMAT:       # always both classes, with the spelling of the file
             spell = {_norm(c): c for c in base}
             base = [spell.get(_norm(c), c) for c in olo.DESMAT_CLASSES] + \
                    [c for c in base if _norm(c) not in {_norm(x) for x in olo.DESMAT_CLASSES}]
@@ -1637,22 +1637,22 @@ class ValidationPanel(QWidget):
         self.work.setVisible(session is not None)
         if session is None:
             return
-        nome, projeto, audit = session
-        self.lbl_session.setText(f'{nome}\n{projeto}' + (' · auditoria' if audit else ''))
-        aberto = bool(self.path)
-        self.box.setVisible(aberto)
+        name, project, audit = session
+        self.lbl_session.setText(f'{name}\n{project}' + (' · auditoria' if audit else ''))
+        is_open = bool(self.path)
+        self.box.setVisible(is_open)
         last = QgsSettings().value(_S + 'arquivo', '') or ''
         if last.startswith(_DB):
-            pode, last = True, last[len(_DB):]
+            can_continue, last = True, last[len(_DB):]
         else:
-            pode = bool(last) and os.path.exists(last)
-        self.btn_continue.setVisible(not aberto and pode)
+            can_continue = bool(last) and os.path.exists(last)
+        self.btn_continue.setVisible(not is_open and can_continue)
         self.btn_continue.setToolTip(last)
-        if aberto:
-            tipo = 'todas as classes do mapa' if self.meta.get('tipo') == olo.FULLMAP else 'desmatamento Prodes'
+        if is_open:
+            kind = 'todas as classes do mapa' if self.meta.get('tipo') == olo.FULLMAP else 'desmatamento Prodes'
             salvo = 'Cada rótulo é salvo na hora.' if self.db is None else \
                 'Cada rótulo é salvo na hora no banco de dados.' if self.editable else self._access
-            self.lbl_file.setText(f'{os.path.basename(self.path)}\nValidação: {tipo}. {salvo}')
+            self.lbl_file.setText(f'{os.path.basename(self.path)}\nValidação: {kind}. {salvo}')
             self.lbl_file.setToolTip(self.path)
             self.btn_finish.setVisible(self.db is not None and self.editable)
             self.btn_finish.setText('Finalizar auditoria' if audit else 'Finalizar camada')
@@ -1739,8 +1739,8 @@ class ValidationPanel(QWidget):
         xy = QgsCoordinateTransform(QgsCoordinateReferenceSystem('EPSG:4326'), self.canvas.mapSettings().destinationCrs(),
                                     QgsProject.instance()).transform(p.xy)
         self.canvas.setCenter(xy)
-        if abs(self.canvas.scale() - VALIDACAO_ESCALA) > 1:
-            self.canvas.zoomScale(VALIDACAO_ESCALA)
+        if abs(self.canvas.scale() - VALIDATION_SCALE) > 1:
+            self.canvas.zoomScale(VALIDATION_SCALE)
         else:
             self.canvas.refresh()
         if self._marker is None:
@@ -1773,10 +1773,10 @@ class ValidationPanel(QWidget):
                 return
             if self.db is not None and p.label and p.fid not in self._mine and not self._audit():
                 # work already in the database: a key pressed by mistake must not change it
-                novo = f'trocar por "{label.replace("_", " ")}"' if label else 'apagar'
+                action_text = f'trocar por "{label.replace("_", " ")}"' if label else 'apagar'
                 if QMessageBox.question(
                         self, 'Validação', f'O ponto {p.fid} já está no banco como "{p.label.replace("_", " ")}". '
-                                           f'Deseja {novo}?',
+                                           f'Deseja {action_text}?',
                         QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                         QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
                     self._show_current()
@@ -1852,9 +1852,9 @@ class ValidationPanel(QWidget):
             QMessageBox.information(self, 'Finalizar', f'Ainda há {pend} ponto(s) pendente(s). '
                                                        'Rotule todos antes de finalizar.')
             return
-        etapa = 'a auditoria de' if audit else ''
+        stage_label = 'a auditoria de' if audit else ''
         if QMessageBox.question(
-                self, 'Finalizar', f'Finalizar {etapa} {self.db.table}? Depois disso você não pode mais trocar '
+                self, 'Finalizar', f'Finalizar {stage_label} {self.db.table}? Depois disso você não pode mais trocar '
                                    'os rótulos desta camada.'.replace('  ', ' '),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
@@ -1935,12 +1935,12 @@ class ValidationPanel(QWidget):
 
     # ------------------------------------------------------------------ accuracy, export
     def _accuracy(self, ask=True):
-        pairs, fora = [], {}
-        na_mapa = {_norm(p.original) for p in self.model.points}
+        pairs, excluded = [], {}
+        map_classes = {_norm(p.original) for p in self.model.points}
         for p in self.model.points:
             if p.label and p.original:
-                if _norm(p.label) in olo.NOT_CLASS and _norm(p.label) not in na_mapa:
-                    fora[p.label] = fora.get(p.label, 0) + 1
+                if _norm(p.label) in olo.NOT_CLASS and _norm(p.label) not in map_classes:
+                    excluded[p.label] = excluded.get(p.label, 0) + 1
                 else:
                     pairs.append((p.original, p.label))
         if not pairs:
@@ -1959,7 +1959,7 @@ class ValidationPanel(QWidget):
         if not self.meta.get('areas'):
             return None
         acc = olo.accuracy(pairs, self.meta['areas'])
-        acc['fora'] = fora
+        acc['fora'] = excluded
         return acc
 
     def show_accuracy(self):
@@ -1983,8 +1983,8 @@ class ValidationPanel(QWidget):
     def export_to(self, folder):
         """Points (.gpkg), tables (.xlsx) and figures (.png). Returns the file names."""
         from osgeo import gdal
-        nome = self.db.table if self.db is not None else os.path.splitext(os.path.basename(self.path))[0]
-        stem = f'{nome}_{time.strftime("%Y-%m-%d_%Hh%Mm%S")}'
+        name = self.db.table if self.db is not None else os.path.splitext(os.path.basename(self.path))[0]
+        stem = f'{name}_{time.strftime("%Y-%m-%d_%Hh%Mm%S")}'
         pts = os.path.join(folder, f'{stem}.gpkg')
         if self.db is not None:
             self._write_copy(pts, self.model.points, self.meta)

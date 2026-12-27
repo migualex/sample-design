@@ -21,12 +21,12 @@ try:
 except ImportError:
     pass
 
-BIOMAS = {
+BIOMES = {
     'Amazônia': 'Amazônia',
     'Pantanal': 'Pantanal',
 }
 
-CLASSES_POR_BIOMA = {
+CLASSES_BY_BIOME = {
 
     ('Amazônia', 'Prodes'): [
         ('Corte_Raso_Solo_Exposto',              'Corte Raso com Solo Exposto',          '#E3509F'),
@@ -47,45 +47,6 @@ CLASSES_POR_BIOMA = {
         ('Corpo_Dagua',                          "Corpo D'Água",                         '#0394F2'),
         ('Area_Inundavel',                       'Área Inundável',                       '#89E1E1')
     ],
-
-    # disabled project, kept for when it is enabled again
-    # ('Amazônia', 'Vegetação Secundária'): [
-    #     ('VS_Terra_Firme',                      'VS Terra Firme',                        '#2E7D32'),
-    #     ('VS_Inundacao_Ocasional',              'VS Inundação Ocasional',                '#6EC6C6'),
-    #     ('Area_Urbanizada',                     'Áreas Urbanizadas',                     '#E91E63'),
-    #     ('Edificacoes',                         'Edificações',                           '#C2185B'),
-    #     ('Agua_Cultura_Aquatica',               'Água: Artificial/Cultura Aquática',     '#0394F2'),
-    #     ('Silvicultura',                        'Silvicultura',                          '#2E7D32'),
-    #     ('Silvicultura_Caducifolia',            'Silvicultura de Espécie Caducifólia',   '#1B5E20'),
-    #     ('Cultura_Perenne',                     'Cultura Perene',                        '#66BB6A'),
-    #     ('Cultura_Temporaria',                  'Cultura Temporária',                    '#43A047'),
-    #     ('Supressao_Mineracao',                 'Supressão Mineração',                   '#8D6E63'),
-    #     ('Solo_Exposto',                        'Supressão com Solo Exposto',            '#D7CCC8'),
-    #     ('Solo_Exposto_Antigo',                 'Supressão com Solo Exposto Antigo',     '#BCAAA4'),
-    #     ('Solo_Exposto_Leiras',                 'Supressão com Solo Exposto e Leiras',   '#A1887F'),
-    #     ('Vegetacao_Remanescente_Antiga',       'Supressão com Vegetação Remanescente Antiga', '#8E735B'),
-    #     ('Vegetacao_Remanescente',              'Supressão com Vegetação Remanescente',        '#7D5A50'),
-    #     ('Vegetacao_Remanescente_Leiras',       'Supressão com Vegetação e Leiras',            '#6D4C41'),
-    #     ('Vegetacao_Campestre_Supressao',       'Supressão em Vegetação Campestre',            '#5D4037'),
-    #     ('Pastagem_Antiga',                     'Pastagem Antiga',                             '#A1887F'),
-    #     ('Pastagem_Rebrota_Antiga',             'Pastagem em Rebrota Antiga',                  '#8D6E63'),
-    #     ('Pasto_Exotico_Supressao',             'Supressão com Pasto Exótico',                 '#6D4C41'),
-    #     ('Fogo_Manejo_Pastagem',                'Fogo para Manejo da Pastagem',                '#D84315'),
-    #     ('Queimada',                            'Queimada',                                    '#B71C1C'),
-    #     ('Natural_Pos_Fogo',                    'Natural Pós Fogo',                            '#D32F2F'),
-    #     ('Campo_Limpo_Umido',                   'Campo Limpo Úmido',                           '#AEEEEE'),
-    #     ('Campo_Limpo_Seco',                    'Campo Limpo Seco',                            '#CDEB8B'),
-    #     ('Campo_Sujo_Umido',                    'Campo Sujo Úmido',                            '#9CCC65'),
-    #     ('Campo_Sujo_Seco',                     'Campo Sujo Seco',                             '#7CB342'),
-    #     ('Savana_Florestada',                   'Savana Florestada',                           '#6B8E23'),
-    #     ('Savana_Arborizada',                   'Savana Arborizada',                           '#7CB342'),
-    #     ('Wetlands',                            'Wetlands',                                    '#00ACC1'),
-    #     ('Area_Umida_Vegetada',                 'Áreas Úmidas com Vegetação',                  '#4DD0E1'),
-    #     ('Hidrografia_Rio',                     'Hidrografia Rio',                             '#0288D1'),
-    #     ('Hidrografia_Lago',                    'Hidrografia Lago',                            '#03A9F4'),
-    #     ('Manejo',                              'Manejo',                                      '#FF7043')
-    # ],
-
     ('Pantanal', 'Prodes'): [
     ('Area_Umida_Vegetada',                 'Áreas Úmidas com Vegetação',                  '#4DD0E1'),
     ('Campo_Com_Murunduns',                 'Campo com Murunduns',                         '#A5D6A7'),
@@ -138,23 +99,23 @@ CLASSES_POR_BIOMA = {
 }
 
 # projects offered at login, per biome
-PROJETOS_POR_BIOMA = {
+PROJECTS_BY_BIOME = {
     'Amazônia': ['Prodes', 'Não Floresta'],
     'Pantanal': ['Prodes', 'Vegetação Secundária'],
 }
 
 # "Validação" tab: point tables with "valida" in the name that belong to each project. Each
 # entry is a schema (all its tables) or "schema.prefix" (only the tables starting with prefix).
-VALIDACAO_CAMADAS = {
+VALIDATION_LAYERS = {
     ('Amazônia', 'Prodes'): ('amzonia', 'public.amz_valida'),
     ('Amazônia', 'Não Floresta'): ('amzonia_nf',),
 }
-VALIDACAO_ESCALA = 10000   # fixed scale (1:x) of the validation
+VALIDATION_SCALE = 10000   # fixed scale (1:x) of the validation
 
 
 # ─────────────────────────────────────────────────────────────────────
 # pygeoapi (OGC API Features) - projects that work through the API and a
-# SQLite work package instead of PostgreSQL/WFS.
+# SQLite work package instead of PostgreSQL.
 # ─────────────────────────────────────────────────────────────────────
 # Use 127.0.0.1, not "localhost": on Windows "localhost" tries IPv6 first
 # and each request may lose ~2 s. For a published API use the HTTPS link,
@@ -174,92 +135,71 @@ API_KEY       = ''
 API_CA_BUNDLE = ''
 
 API_COLLECTIONS = {
-    'amostras': 'output',  # samples (interpretation/audit)
-    'tarefas':  'ptn_tasks',  # cells and locks
+    'samples': 'output',  # samples (interpretation/audit)
+    'tasks':  'ptn_tasks',  # cells and locks
     'tiles':    'tiles_ptn',  # tile grid (read-only)
 }
 
 # Projects served by the API. For each one:
-#   amostras/tarefas/tiles/classes  pygeoapi collections
-#   modos       drawing modes offered ('point', 'square', 'polygon')
-#   campos      extra sample fields of the samples collection
-#   max_scale   fixed maximum zoom (1:x)
-#   pacote      name of the package file: workspace_<pacote>_<tile>.gpkg
-#   campo_ano   (title, value) of the 'prodes' field in the attribute table; default
-#               ('prodes', '<year-1>-<year>')
-#   imagens    'fixas' = July 28 of anos_imagens (default IMAGE_YEARS of bdc_images);
-#               'mes_menor_nuvem' = composites of mes_imagens in anos_imagens, same 16-day
-#               slot every year, the one with the lowest total cloud cover;
-#               with meses_imagens (e.g. (7, 8, 9)) one image per month of each year,
-#               the least-cloud composite of that month, in the order years x months
-#   mascara     reference layers loaded with the images, clipped to the task tile:
-#               camadas = [(source, origem, filter_by_year)], where source is an API
-#               collection (e.g. 'nf_ref_supressao') or a TerraBrasilis WFS layer
-#               ('workspace:layer'); cores = outline colour per origem (no fill);
-#               contramascara = origens of interest: the rest of the tile is covered;
-#               separadas = one black translucent layer per origem, in a group
+#   samples/tasks/tiles/classes  pygeoapi collections
+#   modes         drawing modes offered ('point', 'square', 'polygon')
+#   fields        extra fields of the samples collection
+#   max_scale     fixed maximum zoom (1:x)
+#   package       name in the package file: workspace_<package>_<tile>.gpkg
+#   year_field    (title, value) of the 'prodes' field in the attribute table; default
+#                 ('prodes', '<year-1>-<year>')
+#   images        'month_least_cloud' = least-cloud 16-day composites of image_years, in
+#                 image_month (same slot every year) or in each of image_months;
+#                 'analysis_date' = the date chosen by the user; default = July 28
+#   composition   bands of the images (R, G, B); default B11/B08/B04
+#   mask          reference layers clipped to the task tile:
+#                 layers = [(source, layer key, years)], source is an API collection or a
+#                 TerraBrasilis WFS layer ('workspace:layer'); years: False = all, True = up
+#                 to 'year', (first, last) = only those;
+#                 colors = outline colour per layer key;
+#                 counter_mask = layer keys of interest: the rest of the tile is covered;
+#                 separate = one layer per key; counter_mask_only = the others stay hidden
+#   discipline    users who also collect points with their own class list; the points stay in
+#                 the package and are exported as GeoPackage
+#   terraclass    years of the TerraClass auxiliary layers
 API_PROJECTS = {
     ('Pantanal', 'Vegetação Secundária'): {
-        'amostras': 'output', 'tarefas': 'ptn_tasks', 'tiles': 'tiles_ptn', 'classes': 'ptn_classes',
-        'modos': ('square', 'polygon'), 'campos': ('data_ref', 'tipo_geom'),
+        'samples': 'output', 'tasks': 'ptn_tasks', 'tiles': 'tiles_ptn', 'classes': 'ptn_classes',
+        'modes': ('square', 'polygon'), 'fields': ('data_ref', 'tipo_geom'),
         'max_scale': 10000,
-        # 9 images: July, August and September of 2024, then 2023, then
-        # 2022, each one the 16-day composite of that month with the lowest cloud cover
-        'imagens': 'mes_menor_nuvem', 'anos_imagens': (2024, 2023, 2022), 'meses_imagens': (7, 8, 9),
-        # band composition of the VRT (R, G, B): the Pantanal team works in 8/11/4
-        'composicao': ('B08', 'B11', 'B04'),
-        'pacote': 'vs_pantanal',   # package file: workspace_vs_pantanal_<tile>.gpkg
-        # the samples are copied to biomas_amostras.veg_sec.vs_ptn_2024 (setup_databases.py vs)
-        # 'prodes' field: shown as veg_sec, reference year 2024 (column veg_sec of vs_ptn_2024)
-        'campo_ano': ('veg_sec', '2024'),
-        # visual reference only: Prodes Pantanal layers read from the API
-        'mascara': {'ano': 2023, 'camadas': [
-            # TerraBrasilis Prodes Pantanal shapefiles loaded into the API (setup_databases.py vs);
-            # the TerraBrasilis WFS was often slow or out of the air. Third item: False = all
-            # years, True = up to 'ano', (first, last) = only those years
+        'images': 'month_least_cloud', 'image_years': (2024, 2023, 2022), 'image_months': (7, 8, 9),
+        'composition': ('B08', 'B11', 'B04'),
+        'package': 'vs_pantanal',
+        'year_field': ('veg_sec', '2024'),
+        'mask': {'year': 2023, 'layers': [
             ('ptn_ref_hidrografia', 'hidrografia_ptn', False),
             ('ptn_ref_supressao', 'supressao_ptn', False),
             ('ptn_ref_incremento', 'incremento_ptn', (2004, 2023)),
             ('ptn_ref_residuo', 'residuo_ptn', True),
             ('ptn_ref_marco', 'marco_ue_ptn', False),
         ],
-            # secondary vegetation is looked for inside the Prodes deforestation: only the
-            # counter-mask (rest of the tile, black, alpha 155) goes to the Layers panel; the
-            # Prodes layers stay in the package, used to build it
-            'separadas': True, 'somente_contramascara': True,
-            'contramascara': ('supressao_ptn', 'incremento_ptn', 'residuo_ptn', 'marco_ue_ptn')},
+            # vegetation is looked for inside the Prodes deforestation: only the counter-mask is shown
+            'separate': True, 'counter_mask_only': True,
+            'counter_mask': ('supressao_ptn', 'incremento_ptn', 'residuo_ptn', 'marco_ue_ptn')},
     },
     ('Amazônia', 'Não Floresta'): {
-        'amostras': 'nf_output', 'tarefas': 'nf_tasks', 'tiles': 'tiles_nf', 'classes': 'nf_classes',
-        'modos': ('square', 'polygon'), 'campos': ('data_ref', 'tipo_geom'),
+        'samples': 'nf_output', 'tasks': 'nf_tasks', 'tiles': 'tiles_nf', 'classes': 'nf_classes',
+        'modes': ('square', 'polygon'), 'fields': ('data_ref', 'tipo_geom'),
         'max_scale': 10000,
-        'pacote': 'nf_amazonia',   # package file: workspace_nf_amazonia_<tile>.gpkg
-        # "Coleta Disciplina": users who also collect points with their own class list.
-        # The points stay only in the package (never sent to the API) and are exported
-        # as GeoPackage; the polygons/squares ("Coleta Prodes") go to the API as usual.
-        'disciplina': {'usuarios': ('manoel.ribeiro',)},
-        # Prodes 2026: images of July 2026, 2025 and 2024 (lowest cloud cover)
-        'ano_prodes': 2026, 'imagens': 'mes_menor_nuvem', 'anos_imagens': (2026, 2025, 2024),
-        'mes_imagens': 7,
-        # visual reference only (outlines): TerraBrasilis non-forest layers, loaded into the
-        # NF database by setup_databases.py nf and served by the API (they are not in the WFS)
-        'mascara': {'ano': 2025, 'camadas': [
-            # forest counter-mask (biome minus non-forest): black fill, alpha 150, drawn below
+        'package': 'nf_amazonia',
+        'discipline': {'users': ('manoel.ribeiro',)},
+        'prodes_year': 2026, 'images': 'month_least_cloud', 'image_years': (2026, 2025, 2024),
+        'image_month': 7,
+        'mask': {'year': 2025, 'layers': [
             ('nf_ref_contramascara', 'contramascara_floresta', False),
-            # "Hidrografia" (general hydrography of the biome, TerraBrasilis)
             ('nf_ref_hidrografia_geral', 'hidrografia', False),
-            # "Máscara de área acumulada de supressão da vegetação nativa não florestal (2000)"
             ('nf_ref_supressao', 'supressao_nf', False),
-            # "Hidrografia em não floresta"
             ('nf_ref_hidrografia', 'hidrografia_nf', False),
-            # "Incrementos de supressão da vegetação nativa não florestal" (up to the mask year)
             ('nf_ref_incremento', 'incremento_nf', True),
-            # "Resíduo anual na supressão da vegetação nativa não florestal" (up to the mask year)
             ('nf_ref_residuo', 'residuo_nf', True),
-        ], 'cores': {'supressao_nf': '#FFFF00', 'hidrografia_nf': '#0070FF',
+        ], 'colors': {'supressao_nf': '#FFFF00', 'hidrografia_nf': '#0070FF',
                      'incremento_nf': '#FF3030', 'residuo_nf': '#FF00FF',
                      'hidrografia': '#1E90FF', 'contramascara_floresta': '0,0,0,155'}},
-        # TerraClass Amazônia auxiliary layers (raster clip of the tile, terraclass.py)
         'terraclass': (2024,),
     },
 }
@@ -270,4 +210,4 @@ API_ADMINS = ['miguel.cunha']
 
 # Suggested folder for the SQLite (GeoPackage) work packages.
 # Empty = last folder used, or the user's Documents folder.
-PACOTES_DIR = ''
+PACKAGES_DIR = ''

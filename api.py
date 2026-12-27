@@ -1,28 +1,16 @@
 # -*- coding: utf-8 -*-
 # Created by Miguel Alexandre da Cunha
 """
-Sample Design API: HTTP client and backends of the API projects, and the "API online" endpoint dialog.
-
-Sections: api_local, api_endpoint (merged in 0.8.7).
+HTTP client and backend of the projects served by the API (pygeoapi, OGC API - Features), and the
+"API online" dialog. Every read and write is an HTTP request: no PostgreSQL here.
 """
 
-
-# ===========================================================================
-# api_local
-# ===========================================================================
-#
-# Client for the pygeoapi (OGC API - Features) used by the Pantanal Secondary
-# Vegetation workflow since version 0.70.
-#
-# No PostgreSQL or WFS here: every read and write is an HTTP request.
-#
-# Standard library only, so it works on any QGIS install without extra packages.
-
 import base64
+import html
 import http.client
+import ipaddress
 import json
 import re
-import html
 import socket
 import ssl
 import threading
@@ -30,6 +18,14 @@ import time
 import urllib.parse
 from datetime import datetime, date
 
+from qgis.PyQt.QtCore import Qt
+from qgis.PyQt.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QDialog, QGridLayout, QHBoxLayout,
+    QLabel, QLineEdit, QMessageBox, QPushButton, QVBoxLayout, QWidget,
+)
+from qgis.core import QgsSettings
+
+from . import workers
 from .db_config import (API_LOCAL_URL, API_TIMEOUT_S, API_PAGE_SIZE, API_COLLECTIONS,
                         API_USER, API_PASSWORD, API_KEY, API_CA_BUNDLE)
 
@@ -122,7 +118,6 @@ class ApiError(Exception):
 
 
 CRS_4674 = 'http://www.opengis.net/def/crs/EPSG/0/4674'
-CRS_84 = 'http://www.opengis.net/def/crs/OGC/1.3/CRS84'
 
 
 class ApiClient:
@@ -223,7 +218,7 @@ class ApiClient:
     def _request_locked(self, method, path, params, body):
         data = json.dumps(body).encode('utf-8') if body is not None else None
         url = self._url(path, params)
-        for tentativa in (1, 2):
+        for attempt in (1, 2):
             reused = self._conn is not None
             try:
                 if self._conn is None:
@@ -246,7 +241,7 @@ class ApiClient:
             except (http.client.HTTPException, socket.timeout, ConnectionError, OSError) as e:
                 self.close()
                 # kept-alive connection already closed by the server: retry once
-                if tentativa == 1 and reused and isinstance(
+                if attempt == 1 and reused and isinstance(
                         e, (http.client.RemoteDisconnected, BrokenPipeError,
                             ConnectionResetError, ConnectionAbortedError)):
                     continue
@@ -332,9 +327,9 @@ class ApiClient:
         js = self._json(raw) or {}
         ids = {c.get('id') for c in js.get('collections', [])}
         required = API_COLLECTIONS.values() if required is None else required
-        faltando = [c for c in required if c not in ids]
-        if faltando:
-            return False, f'Coleções ausentes na API: {", ".join(faltando)}'
+        missing = [c for c in required if c not in ids]
+        if missing:
+            return False, f'Coleções ausentes na API: {", ".join(missing)}'
         return True, ''
 
     def whoami(self):
@@ -454,9 +449,9 @@ class ApiClient:
         """
         body = self._clean_feature(feature)
         use_explicit = self._post_explicit_id.get(collection, False)
-        tentativas = [use_explicit] if use_explicit else [False, True]
+        attempts = [use_explicit] if use_explicit else [False, True]
         last_err = None
-        for explicit in tentativas:
+        for explicit in attempts:
             if explicit:
                 body['id'] = self._max_id(collection) + 1
             else:
@@ -474,10 +469,10 @@ class ApiClient:
             h = self._hint_for(collection, status, last_err)
             if status < 500 or h:
                 last_err += h
-                tentativas = [explicit]
+                attempts = [explicit]
                 break
         hint = ''
-        if tentativas == [False, True]:
+        if attempts == [False, True]:
             hint = (' — verifique a tabela no banco da API (sequência do fid, '
                     'tipo da geometria, triggers).')
         raise ApiError(f'Falha ao gravar em {collection}: {last_err}{hint}')
@@ -561,17 +556,17 @@ class PantanalVSApi:
 
     def set_project(self, project=None):
         """Uses the collections of an API_PROJECTS entry (default: Pantanal VS)."""
-        project = project or {'amostras': API_COLLECTIONS['amostras'],
-                              'tarefas': API_COLLECTIONS['tarefas'],
+        project = project or {'samples': API_COLLECTIONS['samples'],
+                              'tasks': API_COLLECTIONS['tasks'],
                               'tiles': API_COLLECTIONS['tiles'],
                               'classes': API_COLLECTIONS.get('classes', 'ptn_classes')}
         self.project = project
-        self.col_amostras = project['amostras']
-        self.col_tarefas = project['tarefas']
+        self.col_samples = project['samples']
+        self.col_tasks = project['tasks']
         self.col_tiles = project['tiles']
         self.col_classes = project.get('classes')
         # pygeoapi leaves DATE columns out of /queryables, so they are not checked by diagnose()
-        self.SAMPLE_FIELDS = self.BASE_SAMPLE_FIELDS + [c for c in project.get('campos', ())
+        self.SAMPLE_FIELDS = self.BASE_SAMPLE_FIELDS + [c for c in project.get('fields', ())
                                                         if c not in ('date', 'data_ref')]
         self._ping_ok_t = 0.0
         self._diag_ok_t = 0.0
@@ -579,7 +574,7 @@ class PantanalVSApi:
         self._invalidate()
 
     def collections(self):
-        return [c for c in (self.col_amostras, self.col_tarefas, self.col_tiles) if c]
+        return [c for c in (self.col_samples, self.col_tasks, self.col_tiles) if c]
 
     def set_endpoint(self, base_url, api_key=None):
         """Switches API address/key and drops everything cached from the previous one."""
@@ -599,7 +594,7 @@ class PantanalVSApi:
         """All ptn_tasks rows (no geometry), briefly cached."""
         if self._scan and time.time() - self._scan[0] < ttl:
             return self._scan[1]
-        rows = list(self.client.iter_items(self.col_tarefas, skip_geometry=True))
+        rows = list(self.client.iter_items(self.col_tasks, skip_geometry=True))
         self._scan = (time.time(), rows)
         return rows
 
@@ -627,22 +622,22 @@ class PantanalVSApi:
         """
         rows = []
         try:
-            rows = [f for f in self.client.iter_items(self.col_tarefas, {'cell_oid': cell_oid})
+            rows = [f for f in self.client.iter_items(self.col_tasks, {'cell_oid': cell_oid})
                     if str(self._row_cell_oid(f)) == str(cell_oid)]
         except ApiError:
             rows = []
         if not rows:
-            f = self.client.get_item(self.col_tarefas, cell_oid)
+            f = self.client.get_item(self.col_tasks, cell_oid)
             rows = [f] if f else []
-        n_linhas = len(rows)
+        n_rows = len(rows)
         if rows and self._cell_is_item_id(rows[0]):
-            n_linhas = self.client.number_matched(self.col_tarefas, {'cell_oid': cell_oid}) or len(rows)
-        if n_linhas > 1 and self._cell_is_item_id(rows[0]):
+            n_rows = self.client.number_matched(self.col_tasks, {'cell_oid': cell_oid}) or len(rows)
+        if n_rows > 1 and self._cell_is_item_id(rows[0]):
             raise ApiError(
-                f'A célula {cell_oid} aparece {n_linhas} vezes em {self.col_tarefas} '
+                f'A célula {cell_oid} aparece {n_rows} vezes em {self.col_tasks} '
                 f'(célula de borda entre tiles), mas a API usa cell_oid como identificador (id_field). '
                 f'A gravação (PUT) atualiza mais de uma linha e o pygeoapi responde HTTP 500. '
-                f'Use no pygeoapi-config.yml, na coleção {self.col_tarefas}, um id_field '
+                f'Use no pygeoapi-config.yml, na coleção {self.col_tasks}, um id_field '
                 f'único por linha (ex.: id_field: id) e reinicie a API.')
         return rows
 
@@ -660,10 +655,6 @@ class PantanalVSApi:
         ok, msg = self.client.ping(self.collections())
         self._ping_ok_t = time.time() if ok else 0.0
         return ok, msg
-
-    def get_pantanal_vs_tiles(self):
-        tiles = {f['properties'].get('tile_2') for f in self._scan_tasks()}
-        return sorted(t for t in tiles if t)
 
     def get_pantanal_vs_tiles_with_status(self):
         """Tiles with the aggregated status and dates of their cells."""
@@ -735,7 +726,7 @@ class PantanalVSApi:
         hit = self._tile_rows.get(tile_name)
         if hit and time.time() - hit[0] < ttl:
             return hit[1]
-        feats = self.client.list_items(self.col_tarefas, {'tile_2': tile_name})
+        feats = self.client.list_items(self.col_tasks, {'tile_2': tile_name})
         self._tile_rows[tile_name] = (time.time(), feats)
         return feats
 
@@ -757,15 +748,6 @@ class PantanalVSApi:
         rows = hit[1] if hit and time.time() - hit[0] < 60 else self._task_rows(cell_oid)
         f = self._row_for_tile(rows)
         return geojson_to_wkt(f.get('geometry')) if f else None
-
-    def get_cell_features(self, cell_ids):
-        """Full features (with geometry) of the given cells."""
-        out = []
-        for oid in cell_ids:
-            f = self._row_for_tile(self._task_rows(oid))
-            if f:
-                out.append(f)
-        return out
 
     def get_cell_bounds_for_tile(self, tile_name):
         out = []
@@ -801,15 +783,15 @@ class PantanalVSApi:
         rows = self._task_rows(cell_oid)
         if not rows:
             return False, 'Célula não encontrada na API.'
-        alvo = [r for r in rows if not guard or guard(r.get('properties') or {})]
-        if not alvo or (require_all and len(alvo) != len(rows)):
+        targets = [r for r in rows if not guard or guard(r.get('properties') or {})]
+        if not targets or (require_all and len(targets) != len(rows)):
             return False, None
         self._invalidate()
-        for f in alvo:
+        for f in targets:
             props = dict(f.get('properties') or {})
             props.update(changes)
             f['properties'] = props
-            self.client.replace_item(self.col_tarefas, f.get('id'), f)
+            self.client.replace_item(self.col_tasks, f.get('id'), f)
         return True, None
 
     def lock_cell(self, cell_oid, username):
@@ -873,77 +855,6 @@ class PantanalVSApi:
         except ApiError as e:
             return False, str(e)
 
-    def fill_audit_for_cell(self, cell_oid, auditor_username, interpreter_username):
-        # 'audit' is filled in the SQLite package when the interpreter's samples
-        # are downloaded (SamplerDock._vs_import_server_samples).
-        return True
-
-    def admin_unlock_cell(self, cell_oid):
-        """
-        Admin: releases the lock in progress without touching finished work
-        (interpretation in progress → clears analyst_1; audit in progress →
-        clears analyst_2). Returns (ok, message).
-        """
-        try:
-            rows = self._task_rows(cell_oid)
-            if not rows:
-                return False, 'Célula não encontrada na API.'
-            feitos = set()
-            for f in rows:
-                p = dict(f.get('properties') or {})
-                if p.get('finished_1') is not True and p.get('analyst_1'):
-                    feitos.add(f'interpretação de {p.get("analyst_1")}')
-                    p.update(FREE_1)
-                elif (p.get('finished_1') is True and p.get('finished_2') is not True
-                      and p.get('analyst_2')):
-                    feitos.add(f'auditoria de {p.get("analyst_2")}')
-                    p.update(FREE_2)
-                else:
-                    continue
-                f['properties'] = p
-                self._invalidate()
-                self.client.replace_item(self.col_tarefas, f.get('id'), f)
-            if not feitos:
-                return False, 'a célula não tem bloqueio em andamento.'
-            return True, 'liberada (' + ', '.join(sorted(feitos)) + ')'
-        except ApiError as e:
-            return False, str(e)
-
-    def reopen_cell(self, cell_oid):
-        """
-        Auditors and administrators: makes a cell available again WITHOUT deleting any
-        sample. A finished audit is reopened (analyst_2/finished_2 cleared, so any auditor
-        can lock the cell and revisit it); a lock in progress (interpretation or audit) is
-        released. Finished interpretation stays finished (it is what the audit reviews).
-        Returns (ok, message).
-        """
-        try:
-            rows = self._task_rows(cell_oid)
-            if not rows:
-                return False, 'célula não encontrada na API.'
-            feitos = set()
-            for f in rows:
-                p = dict(f.get('properties') or {})
-                if p.get('finished_2') is True:
-                    feitos.add(f'auditoria finalizada de {p.get("analyst_2") or "?"} reaberta')
-                    p.update(FREE_2)
-                elif p.get('finished_1') is True and p.get('analyst_2'):
-                    feitos.add(f'auditoria de {p.get("analyst_2")} desbloqueada')
-                    p.update(FREE_2)
-                elif p.get('finished_1') is not True and p.get('analyst_1'):
-                    feitos.add(f'interpretação de {p.get("analyst_1")} desbloqueada')
-                    p.update(FREE_1)
-                else:
-                    continue
-                f['properties'] = p
-                self._invalidate()
-                self.client.replace_item(self.col_tarefas, f.get('id'), f)
-            if not feitos:
-                return False, 'nada para reabrir.'
-            return True, ', '.join(sorted(feitos))
-        except ApiError as e:
-            return False, str(e)
-
     # ---------------------------------------------------------- tile reset
     LOCK_FIELDS = ('analyst_1', 'start_date_1', 'end_date_1',
                    'analyst_2', 'start_date_2', 'end_date_2')
@@ -953,14 +864,14 @@ class PantanalVSApi:
         ptn_tasks rows (with geometry) of the tile cells, including the rows of
         the same cells in neighbouring tiles (border cells).
         """
-        rows = self.client.list_items(self.col_tarefas, {'tile_2': tile_name})
+        rows = self.client.list_items(self.col_tasks, {'tile_2': tile_name})
         oids = {str(self._row_cell_oid(f)) for f in rows}
         ids = {str(f.get('id')) for f in rows}
         for f in self._scan_tasks(ttl=0):
             p = f.get('properties') or {}
             if (str(self._row_cell_oid(f)) in oids and p.get('tile_2') != tile_name
                     and str(f.get('id')) not in ids):
-                full = self.client.get_item(self.col_tarefas, f.get('id'))
+                full = self.client.get_item(self.col_tasks, f.get('id'))
                 if full:
                     rows.append(full)
         return rows
@@ -968,8 +879,8 @@ class PantanalVSApi:
     def tile_lock_summary(self, tile_name):
         """(rows with a lock or work, total rows) of the tile cells."""
         rows = self._tile_task_rows(tile_name)
-        sujas = [f for f in rows if self._row_has_work(f)]
-        return len(sujas), len(rows)
+        used_rows = [f for f in rows if self._row_has_work(f)]
+        return len(used_rows), len(rows)
 
     def _row_has_work(self, f):
         p = f.get('properties') or {}
@@ -981,7 +892,7 @@ class PantanalVSApi:
         Puts every cell of the tile back to free (interpretation and audit),
         border rows in neighbouring tiles included. Returns (changed_rows, errors).
         """
-        alteradas, erros = 0, []
+        n_changed, errors = 0, []
         self._invalidate()
         for f in self._tile_task_rows(tile_name):
             if not self._row_has_work(f):
@@ -990,12 +901,12 @@ class PantanalVSApi:
             p.update(self.FREE_VALUES)
             f['properties'] = p
             try:
-                self.client.replace_item(self.col_tarefas, f.get('id'), f)
-                alteradas += 1
+                self.client.replace_item(self.col_tasks, f.get('id'), f)
+                n_changed += 1
             except ApiError as e:
-                erros.append(f'{self._row_cell_oid(f)}: {e}')
+                errors.append(f'{self._row_cell_oid(f)}: {e}')
         self._invalidate()
-        return alteradas, erros
+        return n_changed, errors
 
     # ---------------------------------------------------------- cell reset
     FREE_VALUES = {**FREE_1, **FREE_2}
@@ -1009,7 +920,7 @@ class PantanalVSApi:
         Admin (testing): puts ALL rows of the cell back to free, interpretation
         and audit, in progress or finished. Returns (changed_rows, errors).
         """
-        alteradas, erros = 0, []
+        n_changed, errors = 0, []
         self._invalidate()
         try:
             rows = rows if rows is not None else self._task_rows(cell_oid)
@@ -1022,13 +933,13 @@ class PantanalVSApi:
             p.update(self.FREE_VALUES)
             f['properties'] = p
             try:
-                self.client.replace_item(self.col_tarefas, f.get('id'), f)
-                alteradas += 1
+                self.client.replace_item(self.col_tasks, f.get('id'), f)
+                n_changed += 1
             except ApiError as e:
-                erros.append(f'{cell_oid}: {e}')
+                errors.append(f'{cell_oid}: {e}')
         self._invalidate()
         self._rows_cache.pop(cell_oid, None)
-        return alteradas, erros
+        return n_changed, errors
 
     def cell_held_by(self, cell_oid, username, audit=False):
         """True if the cell is still locked by the user (in the given phase)."""
@@ -1058,13 +969,6 @@ class PantanalVSApi:
         except ApiError as e:
             return False, str(e)
 
-    def admin_reset_cell(self, cell_oid):
-        try:
-            ok, _ = self._update_task(cell_oid, self.FREE_VALUES)
-            return ok
-        except ApiError:
-            return False
-
     # ---------------------------------------------------------- diagnostics
     @staticmethod
     def _in_degrees(geom):
@@ -1079,87 +983,84 @@ class PantanalVSApi:
         """
         if time.time() - self._diag_ok_t < 600:
             return [], []
-        erros, avisos = self._diagnose()
-        self._diag_ok_t = time.time() if not erros else 0.0
-        return erros, avisos
+        errors, warnings = self._diagnose()
+        self._diag_ok_t = time.time() if not errors else 0.0
+        return errors, warnings
 
     def _diagnose(self):
-        erros, avisos = [], []
+        errors, warnings = [], []
         # storage CRS of each collection
-        for col in (self.col_tarefas, self.col_tiles, self.col_amostras):
+        for col in (self.col_tasks, self.col_tiles, self.col_samples):
             try:
                 info = self.client.collection_info(col)
             except ApiError as e:
-                return [f'{col}: {e}'], avisos
+                return [f'{col}: {e}'], warnings
             storage = str(info.get('storageCrs') or '')
             offered = [str(c) for c in (info.get('crs') or [])]
             if not storage or 'CRS84' in storage.upper():
-                avisos.append(f'{col}: storage_crs é CRS84, mas as tabelas são SRID 4674. Com o '
+                warnings.append(f'{col}: storage_crs é CRS84, mas as tabelas são SRID 4674. Com o '
                               f'GeoAlchemy2 0.20 ou anterior a gravação falha ("SRID=None"). '
                               f'Use storage_crs: {CRS_4674}.')
             elif storage not in offered:
-                erros.append(f'{col}: storage_crs é {storage}, mas ele não está na lista "crs" '
+                errors.append(f'{col}: storage_crs é {storage}, mas ele não está na lista "crs" '
                              f'da coleção. Sem isso a API devolve lat/lon trocados. Inclua '
                              f'{storage} em "crs" no pygeoapi-config.yml.')
-        if erros:
-            return erros, avisos
-        # cells
+        if errors:
+            return errors, warnings
         try:
-            amostra = self.client.first_item(self.col_tarefas)
+            first_row = self.client.first_item(self.col_tasks)
         except ApiError as e:
-            return [f'{self.col_tarefas}: {e}'], avisos
-        if amostra is None:
-            erros.append(f'{self.col_tarefas}: coleção vazia.')
+            return [f'{self.col_tasks}: {e}'], warnings
+        if first_row is None:
+            errors.append(f'{self.col_tasks}: coleção vazia.')
         else:
-            props = set((amostra.get('properties') or {}).keys())
-            falta = [c for c in self.TASK_FIELDS if c not in props]
-            if falta:
-                erros.append(f'{self.col_tarefas}: colunas ausentes: {", ".join(falta)}')
-            if not self._in_degrees(amostra.get('geometry')):
-                erros.append(f'{self.col_tarefas}: a geometria não está em graus '
+            props = set((first_row.get('properties') or {}).keys())
+            missing = [c for c in self.TASK_FIELDS if c not in props]
+            if missing:
+                errors.append(f'{self.col_tasks}: colunas ausentes: {", ".join(missing)}')
+            if not self._in_degrees(first_row.get('geometry')):
+                errors.append(f'{self.col_tasks}: a geometria não está em graus '
                              f'(lon/lat SIRGAS 2000). Verifique o SRID da tabela.')
-            contagem = {}
+            counts = {}
             for f in self._scan_tasks():
                 oid = self._row_cell_oid(f)
-                contagem[oid] = contagem.get(oid, 0) + 1
-            repetidas = [o for o, n in contagem.items() if n > 1]
-            if self._cell_is_item_id(amostra):
+                counts[oid] = counts.get(oid, 0) + 1
+            repeated = [o for o, n in counts.items() if n > 1]
+            if self._cell_is_item_id(first_row):
                 # With id_field = cell_oid pygeoapi merges repeated rows in listings;
                 # the server total (numberMatched) reveals the difference.
-                total = self.client.number_matched(self.col_tarefas)
-                if total is not None and total > len(contagem):
-                    erros.append(
-                        f'{self.col_tarefas}: há {total} linhas para {len(contagem)} cell_oid '
+                total = self.client.number_matched(self.col_tasks)
+                if total is not None and total > len(counts):
+                    errors.append(
+                        f'{self.col_tasks}: há {total} linhas para {len(counts)} cell_oid '
                         f'distintos (células de borda repetidas em mais de um tile) e a API usa '
                         f'cell_oid como id_field. O bloqueio dessas células falha com HTTP 500. '
-                        f'No pygeoapi-config.yml, use em {self.col_tarefas} um id_field único '
+                        f'No pygeoapi-config.yml, use em {self.col_tasks} um id_field único '
                         f'por linha (ex.: id_field: id) e reinicie a API.')
-            elif repetidas:
-                avisos.append(f'{self.col_tarefas}: {len(repetidas)} células aparecem em mais de '
+            elif repeated:
+                warnings.append(f'{self.col_tasks}: {len(repeated)} células aparecem em mais de '
                               f'um tile — o bloqueio é aplicado em todas as linhas da célula.')
-        # tiles
         try:
             t = self.client.first_item(self.col_tiles)
             if t is None:
-                erros.append(f'{self.col_tiles}: coleção vazia.')
+                errors.append(f'{self.col_tiles}: coleção vazia.')
             else:
                 if 'tile' not in (t.get('properties') or {}) and t.get('id') is None:
-                    erros.append(f'{self.col_tiles}: coluna "tile" ausente.')
+                    errors.append(f'{self.col_tiles}: coluna "tile" ausente.')
                 if not self._in_degrees(t.get('geometry')):
-                    erros.append(f'{self.col_tiles}: a geometria não está em graus.')
+                    errors.append(f'{self.col_tiles}: a geometria não está em graus.')
         except ApiError as e:
-            erros.append(f'{self.col_tiles}: {e}')
-        # samples
+            errors.append(f'{self.col_tiles}: {e}')
         try:
-            q = self.client.queryables(self.col_amostras)
+            q = self.client.queryables(self.col_samples)
             if q is not None:
-                falta = [c for c in self.SAMPLE_FIELDS if c not in q]
-                if falta:
-                    erros.append(f'{self.col_amostras}: colunas ausentes: {", ".join(falta)}')
-            self.client.first_item(self.col_amostras, skip_geometry=True)
+                missing = [c for c in self.SAMPLE_FIELDS if c not in q]
+                if missing:
+                    errors.append(f'{self.col_samples}: colunas ausentes: {", ".join(missing)}')
+            self.client.first_item(self.col_samples, skip_geometry=True)
         except ApiError as e:
-            erros.append(f'{self.col_amostras}: {e}')
-        return erros, avisos
+            errors.append(f'{self.col_samples}: {e}')
+        return errors, warnings
 
     # ---------------------------------------------------------- classes
     def _class_rows(self):
@@ -1189,9 +1090,9 @@ class PantanalVSApi:
         try:
             existing = {r['code']: r for r in self._class_rows() if r.get('code')}
             wanted = set()
-            for ordem, (code, label, color) in enumerate(classes):
+            for position, (code, label, color) in enumerate(classes):
                 wanted.add(code)
-                props = {'code': code, 'label': label, 'color': color, 'ordem': ordem, 'ativo': True}
+                props = {'code': code, 'label': label, 'color': color, 'ordem': position, 'ativo': True}
                 row = existing.get(code)
                 feature = {'type': 'Feature', 'geometry': _CLASS_GEOM, 'properties': props}
                 if row is None:
@@ -1213,52 +1114,36 @@ class PantanalVSApi:
 
     # ---------------------------------------------------------- samples
     def list_samples(self, filters=None, with_geometry=False):
-        return self.client.list_items(self.col_amostras, filters, skip_geometry=not with_geometry)
+        return self.client.list_items(self.col_samples, filters, skip_geometry=not with_geometry)
 
     STATS_FIELDS = ['label', 'analyst', 'biome', 'tile', 'ecoregion', 'label_audit']
 
     def sample_properties(self, filters=None, fields=None):
         return [dict(f.get('properties') or {}, fid=f.get('id'))
-                for f in self.client.iter_items(self.col_amostras, filters, skip_geometry=True,
+                for f in self.client.iter_items(self.col_samples, filters, skip_geometry=True,
                                                 properties=fields)]
 
     def create_sample(self, feature):
-        return self.client.create_item(self.col_amostras, feature)
+        return self.client.create_item(self.col_samples, feature)
 
     def update_sample(self, fid, feature):
-        return self.client.replace_item(self.col_amostras, fid, feature)
+        return self.client.replace_item(self.col_samples, fid, feature)
 
     def delete_sample(self, fid):
-        return self.client.delete_item(self.col_amostras, fid)
+        return self.client.delete_item(self.col_samples, fid)
 
 
-# ===========================================================================
-# api_endpoint
-# ===========================================================================
-#
-# Address and access key of the pygeoapi API used by the Pantanal Secondary
-# Vegetation workflow. The user enters the HTTPS address of the online API
-# before selecting cells and again when submitting the work package.
-#
-# The last address and the keys are kept in this computer's QGIS settings
-# (QgsSettings); none of it is written to the SQLite package.
-
-import ipaddress
-
-from qgis.PyQt.QtCore import Qt
-from qgis.PyQt.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QGridLayout, QHBoxLayout,
-    QLabel, QLineEdit, QMessageBox, QPushButton, QVBoxLayout, QWidget,
-)
-from qgis.core import QgsSettings
-
-from . import workers
+# ═══════════════════════════════════════════════════════════════════════
+# API address and access key
+# ═══════════════════════════════════════════════════════════════════════
+# The last address and the keys are kept in the QGIS settings of this computer; none of it is
+# written to the work package.
 
 _S_URL = 'SampleDesign/api/url'
-_S_RECENTES = 'SampleDesign/api/recentes'
-_S_CHAVES = 'SampleDesign/api/chaves'  # {url: key}
-_S_LEMBRAR = 'SampleDesign/api/lembrar_chave'
-_MAX_RECENTES = 8
+_S_RECENT = 'SampleDesign/api/recentes'
+_S_KEYS = 'SampleDesign/api/chaves'  # {url: key}
+_S_REMEMBER = 'SampleDesign/api/lembrar_chave'
+_MAX_RECENT = 8
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -1272,7 +1157,7 @@ def _json_setting(key, default):
     return val if isinstance(val, type(default)) else default
 
 
-def normalizar_url(url):
+def normalize_url(url):
     url = (url or '').strip()
     if url and '://' not in url:
         url = 'https://' + url
@@ -1280,36 +1165,36 @@ def normalizar_url(url):
 
 
 def saved_url():
-    return normalizar_url(QgsSettings().value(_S_URL, '') or API_LOCAL_URL)
+    return normalize_url(QgsSettings().value(_S_URL, '') or API_LOCAL_URL)
 
 
 def recent_urls():
-    urls = [normalizar_url(u) for u in _json_setting(_S_RECENTES, []) if u]
-    atual = saved_url()
-    return [atual] + [u for u in urls if u != atual]
+    urls = [normalize_url(u) for u in _json_setting(_S_RECENT, []) if u]
+    current = saved_url()
+    return [current] + [u for u in urls if u != current]
 
 
 def saved_key(url):
-    return _json_setting(_S_CHAVES, {}).get(normalizar_url(url), '') or API_KEY or ''
+    return _json_setting(_S_KEYS, {}).get(normalize_url(url), '') or API_KEY or ''
 
 
 def remember_key_enabled():
-    return str(QgsSettings().value(_S_LEMBRAR, 'true')).lower() in ('true', '1')
+    return str(QgsSettings().value(_S_REMEMBER, 'true')).lower() in ('true', '1')
 
 
 def save_endpoint(url, key, remember=True):
-    url = normalizar_url(url)
+    url = normalize_url(url)
     s = QgsSettings()
     s.setValue(_S_URL, url)
-    recentes = [url] + [u for u in recent_urls() if u != url]
-    s.setValue(_S_RECENTES, json.dumps(recentes[:_MAX_RECENTES]))
-    chaves = _json_setting(_S_CHAVES, {})
+    recent = [url] + [u for u in recent_urls() if u != url]
+    s.setValue(_S_RECENT, json.dumps(recent[:_MAX_RECENT]))
+    saved_keys = _json_setting(_S_KEYS, {})
     if remember and key:
-        chaves[url] = key
+        saved_keys[url] = key
     else:
-        chaves.pop(url, None)
-    s.setValue(_S_CHAVES, json.dumps(chaves))
-    s.setValue(_S_LEMBRAR, 'true' if remember else 'false')
+        saved_keys.pop(url, None)
+    s.setValue(_S_KEYS, json.dumps(saved_keys))
+    s.setValue(_S_REMEMBER, 'true' if remember else 'false')
 
 
 def apply_saved_endpoint(vs_api):
@@ -1330,20 +1215,20 @@ def _host_local(host):
         return False
 
 
-def _host_rede_interna(host):
+def _host_internal(host):
     try:
         return ipaddress.ip_address(host).is_private
     except ValueError:
         return host.endswith('.local') or '.' not in host
 
 
-def validar_url(url):
+def validate_url(url):
     """
     Returns (normalized_url, error, warning). Plain HTTP is accepted silently only
     for this computer, with a warning on the internal network, and refused on the
     internet (the access key would travel unencrypted).
     """
-    url = normalizar_url(url)
+    url = normalize_url(url)
     if not url:
         return url, 'Informe o endereço da API.', None
     u = urllib.parse.urlsplit(url)
@@ -1354,7 +1239,7 @@ def validar_url(url):
     if u.query or u.fragment:
         return url, 'O endereço não deve ter "?" nem "#".', None
     if u.scheme == 'http' and not _host_local(u.hostname):
-        if _host_rede_interna(u.hostname):
+        if _host_internal(u.hostname):
             return url, None, ('HTTP não tem criptografia: use só na rede interna, para testes.')
         return url, ('Use um endereço que comece com https://. Com HTTP, a chave e as amostras trafegam sem criptografia.'), None
     return url, None, None
@@ -1381,7 +1266,7 @@ class ApiEndpointWidget(QWidget):
         self.combo_url.setMinimumHeight(30)
         self.combo_url.lineEdit().setPlaceholderText('https://servidor.exemplo.org')
         urls = recent_urls()
-        url = normalizar_url(url) if url else urls[0]
+        url = normalize_url(url) if url else urls[0]
         if url not in urls:
             urls.insert(0, url)
         self.combo_url.addItems(urls)
@@ -1436,17 +1321,17 @@ class ApiEndpointWidget(QWidget):
         self.lbl_status.setText(text)
 
     def endpoint(self):
-        return normalizar_url(self.combo_url.currentText()), self.edit_key.text().strip()
+        return normalize_url(self.combo_url.currentText()), self.edit_key.text().strip()
 
     def remember(self):
         return self.chk_remember.isChecked()
 
     def test(self):
         """Checks address and key against the API. Returns (ok, message)."""
-        url, erro, aviso = validar_url(self.combo_url.currentText())
-        if erro:
-            self._status('✗  ' + erro, False)
-            return False, erro
+        url, error, warning = validate_url(self.combo_url.currentText())
+        if error:
+            self._status('✗  ' + error, False)
+            return False, error
         _, key = self.endpoint()
         self.combo_url.setCurrentText(url)
         self._status('Conectando')
@@ -1463,9 +1348,9 @@ class ApiEndpointWidget(QWidget):
                        'uma nova ao administrador.')
             self._status('✗  ' + msg, False)
             return False, msg
-        texto = 'API conectada.' + (f'  Atenção: {aviso}' if aviso else '')
-        self._status('✓  ' + texto, True)
-        return True, texto
+        text = 'API conectada.' + (f'  Atenção: {warning}' if warning else '')
+        self._status('✓  ' + text, True)
+        return True, text
 
 
 class ApiEndpointDialog(QDialog):

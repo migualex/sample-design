@@ -21,8 +21,8 @@ from .db_config import (
     DB_HOST, DB_PORT, DB_NAME,
     DB_ADMIN_USER, DB_ADMIN_PASS,
     DB_USER_USER, DB_USER_PASS,
-    BIOMAS, CLASSES_POR_BIOMA,
-    VALIDACAO_CAMADAS,
+    BIOMES, CLASSES_BY_BIOME,
+    VALIDATION_LAYERS,
 )
 
 
@@ -171,20 +171,13 @@ class DBManager:
             'schema': 'prodes',
             'table': 'prodes_amz_2026',
             'tiles': ('public', 'tiles_amz'),
-            'subregioes': None,
+            'subregions': None,
         },
-        # disabled project, kept for when it is enabled again
-        # ('Amazônia', 'Vegetação Secundária'): {
-        #     'schema': 'veg_sec',
-        #     'table': 'vs_amz_2026',
-        #     'tiles': ('public', 'tiles_amz'),
-        #     'subregioes': None,
-        # },
         ('Pantanal', 'Prodes'): {
             'schema': 'prodes',
             'table': 'prodes_ptn_2026',
             'tiles': ('public', 'tiles_ptn'),
-            'subregioes': ('public', 'subregioes_ptn'),
+            'subregions': ('public', 'subregioes_ptn'),
         },
     }
 
@@ -235,7 +228,7 @@ class DBManager:
         where the database allows it; administrators use their own account.
         """
         where, params = [], []
-        for item in VALIDACAO_CAMADAS.get((biome, project_type), ()):
+        for item in VALIDATION_LAYERS.get((biome, project_type), ()):
             schema, _, prefix = item.partition('.')
             where.append('(g.f_table_schema = %s AND g.f_table_name LIKE %s)')
             params += [schema, prefix.replace('_', r'\_') + '%']
@@ -370,12 +363,12 @@ class DBManager:
                     max_scale INTEGER DEFAULT 10000
                 );
             """)
-            for bioma in BIOMAS.keys():
+            for biome_name in BIOMES.keys():
                 cur.execute("""
                     INSERT INTO public.biome_config (bioma, max_scale)
                     VALUES (%s, 10000)
                     ON CONFLICT (bioma) DO NOTHING;
-                """, (bioma,))
+                """, (biome_name,))
 
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS public.user_biomes (
@@ -396,7 +389,7 @@ class DBManager:
                 schema = config['schema']
                 table = config['table']
                 tiles_schema, tiles_table = config['tiles']
-                sub_info = config.get('subregioes')
+                sub_info = config.get('subregions')
 
                 cur.execute(f"""
                     CREATE TABLE IF NOT EXISTS {schema}.{table} (
@@ -575,13 +568,13 @@ class DBManager:
             cur.close()
             conn.close()
 
-    def register_user(self, username, nome_completo, password, bioma_padrao):
+    def register_user(self, username, full_name, password, default_biome):
         if len(username.strip()) < 3:
             return False, 'Nome de usuário deve ter ao menos 3 caracteres.'
         if len(password) < 6:
             return False, 'Senha deve ter ao menos 6 caracteres.'
-        if bioma_padrao not in BIOMAS:
-            return False, f'Bioma inválido: {bioma_padrao}'
+        if default_biome not in BIOMES:
+            return False, f'Bioma inválido: {default_biome}'
         conn = self._admin_conn()
         cur = conn.cursor()
         try:
@@ -589,13 +582,13 @@ class DBManager:
                 """INSERT INTO public.interpreters
                    (username, nome_completo, senha_hash, bioma_padrao, is_auditor)
                    VALUES (%s, %s, %s, %s, FALSE)""",
-                (username.strip(), nome_completo.strip(),
-                 _hash_password(password), bioma_padrao)
+                (username.strip(), full_name.strip(),
+                 _hash_password(password), default_biome)
             )
             cur.execute(
                 """INSERT INTO public.user_biomes (username, biome)
                    VALUES (%s, %s) ON CONFLICT DO NOTHING""",
-                (username.strip(), bioma_padrao)
+                (username.strip(), default_biome)
             )
             conn.commit()
             return True, ''
@@ -685,7 +678,7 @@ class DBManager:
             cur.close()
             conn.close()
 
-    def get_contagem(self, biome, project_type, username=None, tile=None, ecoregion=None, all_interpreters=False):
+    def get_counts(self, biome, project_type, username=None, tile=None, ecoregion=None, all_interpreters=False):
         config = self._get_config(biome, project_type)
         schema, table = config['schema'], config['table']
         conn = self._project_admin_conn(biome, project_type)
@@ -717,7 +710,7 @@ class DBManager:
             cur.close()
             conn.close()
 
-    def get_tiles_ecorregioes(self, biome, project_type, username):
+    def get_tiles_ecoregions(self, biome, project_type, username):
         config = self._get_config(biome, project_type)
         schema, table = config['schema'], config['table']
         conn = self._project_admin_conn(biome, project_type)
@@ -745,7 +738,7 @@ class DBManager:
 
     def get_ecoregion_display_map(self, biome, project_type):
         config = self._get_config(biome, project_type)
-        sub = config.get('subregioes')
+        sub = config.get('subregions')
         if not sub:
             return {}
         schema, table = sub
@@ -798,9 +791,9 @@ class DBManager:
                 rows = cur.fetchall()
                 if rows:
                     return [(r[0], r[1], r[2]) for r in rows]
-            return list(CLASSES_POR_BIOMA.get((biome, project_type), []))
+            return list(CLASSES_BY_BIOME.get((biome, project_type), []))
         except Exception:
-            return list(CLASSES_POR_BIOMA.get((biome, project_type), []))
+            return list(CLASSES_BY_BIOME.get((biome, project_type), []))
         finally:
             cur.close()
             conn.close()
@@ -820,12 +813,12 @@ class DBManager:
         try:
             cur.execute(f"DELETE FROM {schema}.classes_custom WHERE analyst = ANY(%s)",
                         ([username] + ([replaces] if replaces else []),))
-            for ordem, (code, label, color) in enumerate(classes):
+            for position, (code, label, color) in enumerate(classes):
                 cur.execute(f"""
                     INSERT INTO {schema}.classes_custom
                     (analyst, code, label, color, ordem)
                     VALUES (%s, %s, %s, %s, %s)
-                """, (username, code, label, color, ordem))
+                """, (username, code, label, color, position))
             conn.commit()
             return True, ''
         except Exception as e:
